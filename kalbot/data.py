@@ -114,18 +114,30 @@ def load_markets(series: str, days: int = 7, refresh: bool = False) -> pd.DataFr
     return df
 
 
-def load_trades(ticker: str, refresh: bool = False) -> pd.DataFrame:
-    """Every public trade print for one market, oldest first.
+def load_trades(ticker: str, since=None, refresh: bool = False) -> pd.DataFrame:
+    """Public trade prints for one market, oldest first.
 
     Columns: ts, yes_price, no_price, count, taker_side, is_block_trade.
+    `since` (a UTC datetime) fetches only trades at or after that time -- the
+    tape runs ~47k prints per 15-minute window, so the last few minutes before
+    close cost a fraction of the full history.
+
     A closed market's tape never changes, so the cache is permanent; pass
     refresh=True to re-pull a market that was still open when first fetched.
     """
-    path = DATA_DIR / "trades" / f"{ticker}.parquet"
+    trades_dir = DATA_DIR / "trades"
+    full = trades_dir / f"{ticker}.parquet"
+    path = full if since is None else trades_dir / f"{ticker}_from{int(since.timestamp())}.parquet"
     if path.exists() and not refresh:
         return pd.read_parquet(path)
+    # a cached full tape already contains the window -- slice it, don't re-download
+    if since is not None and full.exists() and not refresh:
+        return pd.read_parquet(full).query("ts >= @since").reset_index(drop=True)
 
-    raw = paginate("/markets/trades", "trades", {"ticker": ticker, "limit": 1000})
+    params = {"ticker": ticker, "limit": 1000}
+    if since is not None:
+        params["min_ts"] = int(since.timestamp())
+    raw = paginate("/markets/trades", "trades", params)
     df = pd.DataFrame([{
         "ts": t["created_time"],
         "yes_price": _num(t.get("yes_price_dollars")),
@@ -146,15 +158,19 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Download and cache a Kalshi series to data/")
     ap.add_argument("--series", default="KXBTC15M")
     ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--minutes", type=float, default=5,
+                    help="only fetch trades in the last N minutes before close; 0 = full tape")
     ap.add_argument("--refresh", action="store_true")
     args = ap.parse_args(argv)
 
     markets = load_markets(args.series, args.days, args.refresh)
     print(f"{len(markets)} settled markets", flush=True)
+    window = timedelta(minutes=args.minutes) if args.minutes else None
     total = 0
-    for i, ticker in enumerate(markets["ticker"], 1):
-        total += len(load_trades(ticker, args.refresh))
-        print(f"[{i}/{len(markets)}] {ticker} cumulative trades={total:,}", flush=True)
+    for i, row in enumerate(markets.itertuples(), 1):
+        since = row.close_time - window if window else None
+        total += len(load_trades(row.ticker, since, args.refresh))
+        print(f"[{i}/{len(markets)}] {row.ticker} cumulative trades={total:,}", flush=True)
     return 0
 
 

@@ -128,3 +128,37 @@ def test_summarize_drawdown_and_streak():
 def test_summarize_flags_small_samples():
     assert metrics.summarize(_trades([1] * 99))["unreliable"] is True
     assert metrics.summarize(_trades([1] * 100))["unreliable"] is False
+
+
+def test_load_trades_since_sends_min_ts(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    monkeypatch.setattr(data, "DATA_DIR", tmp_path)
+    captured = {}
+
+    def fake_paginate(path, key, params, **kw):
+        captured.update(params)
+        return [{"created_time": "2026-11-06T19:57:00Z", "yes_price_dollars": "0.9",
+                 "no_price_dollars": "0.1", "count_fp": "1", "taker_side": "yes"}]
+
+    monkeypatch.setattr(data, "paginate", fake_paginate)
+    since = datetime(2026, 11, 6, 19, 55, tzinfo=timezone.utc)
+    data.load_trades("WINDOWED", since)
+    assert captured["min_ts"] == int(since.timestamp())
+    assert (tmp_path / "trades" / f"WINDOWED_from{int(since.timestamp())}.parquet").exists()
+
+
+def test_load_trades_slices_a_cached_full_tape(monkeypatch, tmp_path):
+    """A full tape already on disk covers any window -- don't re-download it."""
+    from datetime import datetime, timezone
+    monkeypatch.setattr(data, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(data, "paginate", lambda *a, **k: [
+        {"created_time": f"2026-11-06T19:5{m}:00Z", "yes_price_dollars": "0.9",
+         "no_price_dollars": "0.1", "count_fp": "1", "taker_side": "yes"} for m in (3, 6, 9)])
+    data.load_trades("FULL")
+
+    def boom(*a, **k):
+        raise AssertionError("re-downloaded a window already covered by the full tape")
+
+    monkeypatch.setattr(data, "paginate", boom)
+    windowed = data.load_trades("FULL", datetime(2026, 11, 6, 19, 55, tzinfo=timezone.utc))
+    assert len(windowed) == 2  # 19:56 and 19:59, not 19:53
