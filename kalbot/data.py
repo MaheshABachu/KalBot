@@ -13,6 +13,7 @@ fractional strings (`count_fp`) -- Kalshi fills sub-contract quantities.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -22,7 +23,9 @@ import pandas as pd
 import requests
 
 BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+# KALBOT_DATA_DIR lets git worktrees share one cache instead of copying it.
+DATA_DIR = Path(os.environ.get("KALBOT_DATA_DIR")
+                or Path(__file__).resolve().parent.parent / "data")
 MIN_INTERVAL = 0.25  # s between requests; unauthenticated reads 429 above ~4/s
 
 _session = requests.Session()
@@ -133,6 +136,16 @@ def load_trades(ticker: str, since=None, refresh: bool = False) -> pd.DataFrame:
     # a cached full tape already contains the window -- slice it, don't re-download
     if since is not None and full.exists() and not refresh:
         return pd.read_parquet(full).query("ts >= @since").reset_index(drop=True)
+    # Asked for the full tape with only a window cached: hand back the widest
+    # window we have. Re-pulling full depth is ~47 requests per market, so a
+    # caller that just wants "the trades" should not trip an hours-long
+    # download by accident. Pass refresh=True to force the real thing.
+    if since is None and not refresh:
+        windows = list(trades_dir.glob(f"{ticker}_from*.parquet"))
+        if windows:
+            widest = min(windows, key=lambda w: int(w.stem.split("_from")[1]))
+            print(f"{ticker}: no full tape cached, using {widest.name}", file=sys.stderr)
+            return pd.read_parquet(widest)
 
     params = {"ticker": ticker, "limit": 1000}
     if since is not None:

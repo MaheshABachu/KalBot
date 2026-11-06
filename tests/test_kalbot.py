@@ -162,3 +162,20 @@ def test_load_trades_slices_a_cached_full_tape(monkeypatch, tmp_path):
     monkeypatch.setattr(data, "paginate", boom)
     windowed = data.load_trades("FULL", datetime(2026, 11, 6, 19, 55, tzinfo=timezone.utc))
     assert len(windowed) == 2  # 19:56 and 19:59, not 19:53
+
+
+def test_load_trades_falls_back_to_a_cached_window(monkeypatch, tmp_path, capsys):
+    """Asking for the full tape must not silently re-download ~47 pages/market."""
+    from datetime import datetime, timezone
+    monkeypatch.setattr(data, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(data, "paginate", lambda *a, **k: [
+        {"created_time": "2026-11-06T19:57:00Z", "yes_price_dollars": "0.9",
+         "no_price_dollars": "0.1", "count_fp": "1", "taker_side": "yes"}])
+    data.load_trades("W", datetime(2026, 11, 6, 19, 55, tzinfo=timezone.utc))
+
+    def boom(*a, **k):
+        raise AssertionError("re-downloaded the full tape instead of using the window")
+
+    monkeypatch.setattr(data, "paginate", boom)
+    assert len(data.load_trades("W")) == 1
+    assert "no full tape cached" in capsys.readouterr().err

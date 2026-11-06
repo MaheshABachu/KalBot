@@ -4,3 +4,5 @@ data/
 kalshi_cache/
 .pytest_cache/
 kxbtc15m_scan.csv
+.env
+*.pem
