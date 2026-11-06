@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+data/
+kalshi_cache/
+.pytest_cache/
+kxbtc15m_scan.csv
