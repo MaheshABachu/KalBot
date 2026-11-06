@@ -1,0 +1,14 @@
+# secrets
+apiKey.txt
+*.key
+*.pem
+
+# generated
+__pycache__/
+kalshi_cache/
+momo_signals.csv
+momo_trades.csv
+latency_log.csv
+STOP
+kxbtc15m_scan.csv
+momo_results.json
