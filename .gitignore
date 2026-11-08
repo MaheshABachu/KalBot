@@ -12,3 +12,7 @@ latency_log.csv
 STOP
 kxbtc15m_scan.csv
 momo_results.json
+accel_ticks_*.csv
+accel_trades*.csv
+STOP_ACCEL
+latency_reports/

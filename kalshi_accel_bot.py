@@ -13,16 +13,17 @@ Every second
 
 Buy (only after the first 5 minutes of the window, and with >= 2 min left)
 -------------------------------------------------------------------------
-  the side going up has velocity >= 0.2 c/s AND acceleration >= 0.02 c/s^2,
+  the side going up has velocity >= 3 c/s (flat cents, measured over --window s),
   ask 20c-90c, spread <= 2c, no open position, cooldown/limits OK
+  (optional extra filter: --accel-min)
   -> buy at the ask (live: immediate-or-cancel limit at ask + 1c)
 
 Sell (checked every second, first rule that fires wins)
 -------------------------------------------------------
   1. stop-loss : bid <= 80% of entry price (20% stop)
   2. time exit : 60 s or less left in the window -> sell at bid
-  3. accel = 0 : acceleration <= 0 AND net profit >= 5c/contract after both fees
-                 (if profit is under 5c the bot keeps holding)
+  3. vel <= 0  : the side's velocity is 0 or reversed -> sell at bid, any P&L
+                 (optional profit floor: --min-profit)
 
 Warning: the 1-minute backtest showed buy-ask / sell-bid scalping losing money
 (two fees + spread). This bot could not be backtested (needs 1-second data), so
@@ -52,8 +53,8 @@ from datetime import datetime
 from pathlib import Path
 
 from kalshi_trade import DEMO_HOST, fnum, parse_ts
-from kalshi_momo_bot import (PROD_HOST, ApiError, BotApi, append_csv, current_market, find_key_file,
-                             find_key_id, log, now_utc, quotes, stamp)
+from kalshi_momo_bot import (PROD_HOST, ApiError, BotApi, append_csv, book_quotes, current_market,
+                             find_key_file, find_key_id, log, now_utc, stamp)
 
 HERE = Path(__file__).resolve().parent
 TRADES_CSV = HERE / "accel_trades.csv"
@@ -63,7 +64,7 @@ TRADE_FIELDS = ["open_local", "close_local", "ticker", "side", "count", "entry",
                 "exit_fee", "pnl", "pnl_per_contract", "held_s", "exit_reason", "entry_vel", "entry_accel",
                 "mode"]
 TICK_FIELDS = ["time_local", "ticker", "seconds_left", "yes_bid", "yes_ask", "yes_mid", "vel_cps",
-               "accel_cps2", "position", "note"]
+               "accel_cps2", "position", "note", "yes_bid_size", "yes_ask_size"]
 
 
 def order_fee(count: float, price: float) -> float:
@@ -161,9 +162,11 @@ class AccelBot:
     # ---------- loop ----------
     def run(self):
         a = self.a
+        acc_s = "off" if a.accel_min is None else f">= {a.accel_min}c/s^2"
+        mp_s = "any P&L" if a.min_profit is None else f"net >= {a.min_profit:g}c"
         log(f"accel bot starting — {self.mode.upper()}, {a.contracts} contracts/trade, after minute "
-            f"{a.start_after:g} of window, vel >= {a.vel_min}c/s, accel >= {a.accel_min}c/s^2, "
-            f"ask {a.min_price:g}-{a.max_price:g}c, stop {a.stop_pct:g}%, take >= {a.min_profit:g}c net")
+            f"{a.start_after:g} of window, buy vel >= {a.vel_min}c/s over {a.window:g}s (accel {acc_s}), "
+            f"sell vel <= {a.exit_vel:g} ({mp_s}), ask {a.min_price:g}-{a.max_price:g}c, stop {a.stop_pct:g}%")
         if not a.dry_run:
             bal = self.api.get("/portfolio/balance", auth=True)
             log(f"balance ${fnum(bal.get('balance_dollars')):.2f}")
@@ -197,10 +200,10 @@ class AccelBot:
             self.kin.reset()
             self.window_entries = 0
             log(f"new window {self.ticker} closes {self.close.astimezone():%H:%M}")
-        else:
-            m = self.api.get(f"/markets/{self.ticker}")["market"]
+            self.market = m
+        m = self.market
 
-        q = quotes(m)
+        q = book_quotes(self.api, self.ticker)
         secs_left = (self.close - now_utc()).total_seconds()
         elapsed = (now_utc() - self.open_t).total_seconds()
         v = acc = None
@@ -219,7 +222,8 @@ class AccelBot:
             yes_bid=q["yes"][0] if q else "", yes_ask=q["yes"][1] if q else "",
             yes_mid=round(q["yes_mid"], 4) if q else "",
             vel_cps="" if v is None else round(v, 4), accel_cps2="" if acc is None else round(acc, 5),
-            position=f"{self.pos['side']}@{self.pos['entry']:.2f}" if self.pos else "", note=note))
+            position=f"{self.pos['side']}@{self.pos['entry']:.2f}" if self.pos else "", note=note,
+            yes_bid_size=q["size"]["yes"][0] if q else "", yes_ask_size=q["size"]["yes"][1] if q else ""))
 
         if t - self.last_settle > 30 and self.pending:
             self.settle_pending()
@@ -240,7 +244,7 @@ class AccelBot:
             return ""
         for side, sv, sa in (("yes", v, acc), ("no", -v, -acc)):
             bid, ask = q[side]
-            if sv < a.vel_min or sa < a.accel_min:
+            if sv < a.vel_min or (a.accel_min is not None and sa < a.accel_min):
                 continue
             if not (a.min_price / 100 <= ask <= a.max_price / 100):
                 continue
@@ -284,7 +288,7 @@ class AccelBot:
         if not q:
             return "hold: no book"
         bid = q[p["side"]][0]
-        sa = None if acc is None else (acc if p["side"] == "yes" else -acc)
+        sv = None if v is None else (v if p["side"] == "yes" else -v)
         n = p["remaining"]
         net_pc = bid - p["entry"] - (p["entry_fee"] + order_fee(p["count"], bid)) / p["count"]
         reason = None
@@ -292,8 +296,8 @@ class AccelBot:
             reason = "stop"
         elif secs_left <= a.exit_before:
             reason = "time"
-        elif sa is not None and sa <= 0 and net_pc * 100 >= a.min_profit:
-            reason = "accel0"
+        elif sv is not None and sv <= a.exit_vel and (a.min_profit is None or net_pc * 100 >= a.min_profit):
+            reason = "vel0"
         if reason is None:
             return f"hold net {net_pc*100:+.1f}c"
         return self.exit(bid, n, reason)
@@ -419,9 +423,10 @@ def main():
     p.add_argument("--key-id")
     p.add_argument("--key-file")
     p.add_argument("--contracts", type=int, default=10)
-    p.add_argument("--window", type=float, default=10, help="seconds per velocity window (default 10)")
-    p.add_argument("--vel-min", type=float, default=0.2, help="min velocity c/s to buy (default 0.2)")
-    p.add_argument("--accel-min", type=float, default=0.02, help="min acceleration c/s^2 to buy (default 0.02)")
+    p.add_argument("--window", type=float, default=5, help="seconds per velocity window (default 5)")
+    p.add_argument("--vel-min", type=float, default=3.0, help="min velocity c/s to buy (default 3)")
+    p.add_argument("--exit-vel", type=float, default=0.0, help="sell when velocity <= this c/s (default 0)")
+    p.add_argument("--accel-min", type=float, default=None, help="optional min acceleration c/s^2 to buy (default off)")
     p.add_argument("--start-after", type=float, default=5, help="no entries before this minute of the window (default 5)")
     p.add_argument("--entry-cutoff", type=float, default=2, help="no entries with fewer minutes left (default 2)")
     p.add_argument("--exit-before", type=float, default=60, help="force sell with this many seconds left (default 60)")
@@ -429,7 +434,8 @@ def main():
     p.add_argument("--max-price", type=float, default=90, help="max ask in cents (default 90)")
     p.add_argument("--max-spread", type=float, default=2, help="max spread in cents (default 2)")
     p.add_argument("--stop-pct", type=float, default=20, help="stop-loss, %% of entry price (default 20)")
-    p.add_argument("--min-profit", type=float, default=5, help="min net c/contract to sell on accel=0 (default 5)")
+    p.add_argument("--min-profit", type=float, default=None,
+                   help="optional min net c/contract before selling on vel<=0 (default off: sell at any P&L)")
     p.add_argument("--slippage", type=float, default=1, help="live buy limit = ask + this many cents (default 1)")
     p.add_argument("--cooldown", type=float, default=20, help="seconds after an entry before the next (default 20)")
     p.add_argument("--max-per-window", type=int, default=3)

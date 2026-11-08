@@ -65,7 +65,7 @@ PROD_HOST = "https://api.elections.kalshi.com"
 TRADE_FIELDS = ["time_local", "ticker", "side", "seconds_left", "ask", "limit", "mom_cents",
                 "count", "filled", "cost", "fees", "order_id", "status", "result", "pnl", "settled_local"]
 SIGNAL_FIELDS = ["time_local", "ticker", "side", "seconds_left", "bid", "ask", "spread_cents",
-                 "mom_cents", "action"]
+                 "mom_cents", "action", "bid_size", "ask_size"]
 
 
 # --------------------------------------------------------------------------
@@ -184,6 +184,24 @@ def quotes(m: dict) -> dict | None:
     return {"yes": (yb, ya), "no": (round(1 - ya, 4), round(1 - yb, 4)), "yes_mid": (yb + ya) / 2}
 
 
+def book_quotes(api: BotApi, ticker: str) -> dict | None:
+    """Live quotes from the order book (refreshes ~4x/second; the /markets
+    summary is cached ~10s). Kalshi books hold YES bids and NO bids only:
+    YES ask = 1 - best NO bid. Also returns size at the best prices."""
+    ob = api.get(f"/markets/{ticker}/orderbook").get("orderbook_fp") or {}
+    yes = [(fnum(p), fnum(q)) for p, q in ob.get("yes_dollars") or []]
+    no = [(fnum(p), fnum(q)) for p, q in ob.get("no_dollars") or []]
+    if not yes or not no:
+        return None
+    yb, yq = max(yes)
+    nb, nq = max(no)
+    ya = round(1 - nb, 4)
+    if not (0 < yb < 1 and 0 < ya < 1 and ya >= yb):
+        return None
+    return {"yes": (yb, ya), "no": (nb, round(1 - yb, 4)), "yes_mid": (yb + ya) / 2,
+            "size": {"yes": (yq, nq), "no": (nq, yq)}}  # (contracts at bid, contracts at ask)
+
+
 def seed_history(api: BotApi, m: dict, hist: deque) -> None:
     """Fill the mid-price history from 1-minute candles so a bot started
     mid-window can still trade (public endpoint, no auth)."""
@@ -285,15 +303,14 @@ class Bot:
                     self.last_status = t
                 time.sleep(5)
                 return
-            self.ticker, self.close = m["ticker"], parse_ts(m["close_time"])
+            self.ticker, self.close, self.market = m["ticker"], parse_ts(m["close_time"]), m
             self.hist.clear()
             seed_history(self.api, m, self.hist)
             log(f"new window {self.ticker} closes {self.close.astimezone().strftime('%H:%M')} "
                 f"(seeded {len(self.hist)} candles)")
-        else:
-            m = self.api.get(f"/markets/{self.ticker}")["market"]
+        m = self.market
 
-        q = quotes(m)
+        q = book_quotes(self.api, self.ticker)
         if q:
             self.hist.append((t, q["yes_mid"]))
 
@@ -324,7 +341,8 @@ class Bot:
             if mom * 100 <= self.a.mom_cents:
                 continue
             sig = dict(time_local=stamp(), ticker=self.ticker, side=side, seconds_left=round(secs_left),
-                       bid=bid, ask=ask, spread_cents=round(spread * 100, 1), mom_cents=round(mom * 100, 1))
+                       bid=bid, ask=ask, spread_cents=round(spread * 100, 1), mom_cents=round(mom * 100, 1),
+                       bid_size=q["size"][side][0], ask_size=q["size"][side][1])
             if spread * 100 > self.a.max_spread + 1e-9:
                 append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action="skip: wide spread"))
                 continue
