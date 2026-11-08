@@ -10,20 +10,23 @@ Every second
   * acceleration = (velocity last 10 s - velocity prior 10 s) / 10 (cents / second^2)
     (for the NO side both are negated)
   * log one row to accel_ticks_YYYY-MM-DD.csv
+  (quotes come from the order book, ~4 updates/second)
 
 Buy (only after the first 5 minutes of the window, and with >= 2 min left)
 -------------------------------------------------------------------------
-  the side going up has velocity >= 3 c/s (flat cents, measured over --window s),
+  the side going up has velocity >= 0.2 c/s AND acceleration >= 0.02 c/s^2,
   ask 20c-90c, spread <= 2c, no open position, cooldown/limits OK
-  (optional extra filter: --accel-min)
   -> buy at the ask (live: immediate-or-cancel limit at ask + 1c)
 
 Sell (checked every second, first rule that fires wins)
 -------------------------------------------------------
   1. stop-loss : bid <= 80% of entry price (20% stop)
   2. time exit : 60 s or less left in the window -> sell at bid
-  3. vel <= 0  : the side's velocity is 0 or reversed -> sell at bid, any P&L
-                 (optional profit floor: --min-profit)
+  3. accel = 0 : acceleration <= 0 AND net profit >= 5c/contract after both fees
+                 (if profit is under 5c the bot keeps holding)
+
+This file is also the engine for kalshi_velocity_bot.py (3c/s version), which
+runs the same code with different defaults, logs and kill file.
 
 Warning: the 1-minute backtest showed buy-ask / sell-bid scalping losing money
 (two fees + spread). This bot could not be backtested (needs 1-second data), so
@@ -57,8 +60,14 @@ from kalshi_momo_bot import (PROD_HOST, ApiError, BotApi, append_csv, book_quote
                              find_key_file, find_key_id, log, now_utc, stamp)
 
 HERE = Path(__file__).resolve().parent
-TRADES_CSV = HERE / "accel_trades.csv"
-STOP_FILE = HERE / "STOP_ACCEL"
+
+# Each bot = same engine, different defaults + its own logs and kill file.
+PROFILES = {
+    "accel": dict(name="accel bot", prefix="accel", stop="STOP_ACCEL",
+                  window=10, vel_min=0.2, accel_min=0.02, exit_on="accel", exit_vel=0.0, min_profit=5.0),
+    "velocity": dict(name="velocity bot", prefix="vel", stop="STOP_VEL",
+                     window=5, vel_min=3.0, accel_min=None, exit_on="vel", exit_vel=0.0, min_profit=None),
+}
 
 TRADE_FIELDS = ["open_local", "close_local", "ticker", "side", "count", "entry", "exit", "entry_fee",
                 "exit_fee", "pnl", "pnl_per_contract", "held_s", "exit_reason", "entry_vel", "entry_accel",
@@ -120,8 +129,10 @@ class Kinematics:
 # Bot
 # --------------------------------------------------------------------------
 class AccelBot:
-    def __init__(self, api: BotApi, args):
-        self.api, self.a = api, args
+    def __init__(self, api: BotApi, args, profile: dict):
+        self.api, self.a, self.prof = api, args, profile
+        self.trades_csv = HERE / f"{profile['prefix']}_trades.csv"
+        self.stop_file = HERE / profile["stop"]
         self.kin = Kinematics(args.window)
         self.ticker = None
         self.close = None
@@ -136,15 +147,15 @@ class AccelBot:
 
     # ---------- logs / risk ----------
     def tick_log(self, row: dict):
-        path = HERE / f"accel_ticks_{datetime.now():%Y-%m-%d}.csv"
+        path = HERE / f"{self.prof['prefix']}_ticks_{datetime.now():%Y-%m-%d}.csv"
         append_csv(path, TICK_FIELDS, row)
 
     def today(self) -> tuple[float, int]:
-        if not TRADES_CSV.exists():
+        if not self.trades_csv.exists():
             return 0.0, 0
         day = datetime.now().strftime("%Y-%m-%d")
         pnl, n = 0.0, 0
-        with TRADES_CSV.open(newline="") as fh:
+        with self.trades_csv.open(newline="") as fh:
             for r in csv.DictReader(fh):
                 if r["open_local"].startswith(day):
                     n += 1
@@ -164,15 +175,17 @@ class AccelBot:
         a = self.a
         acc_s = "off" if a.accel_min is None else f">= {a.accel_min}c/s^2"
         mp_s = "any P&L" if a.min_profit is None else f"net >= {a.min_profit:g}c"
-        log(f"accel bot starting — {self.mode.upper()}, {a.contracts} contracts/trade, after minute "
+        sell_s = f"accel <= 0" if a.exit_on == "accel" else f"vel <= {a.exit_vel:g}"
+        log(f"{self.prof['name']} starting — {self.mode.upper()}, {a.contracts} contracts/trade, after minute "
             f"{a.start_after:g} of window, buy vel >= {a.vel_min}c/s over {a.window:g}s (accel {acc_s}), "
-            f"sell vel <= {a.exit_vel:g} ({mp_s}), ask {a.min_price:g}-{a.max_price:g}c, stop {a.stop_pct:g}%")
+            f"sell {sell_s} ({mp_s}), ask {a.min_price:g}-{a.max_price:g}c, stop {a.stop_pct:g}%")
         if not a.dry_run:
             bal = self.api.get("/portfolio/balance", auth=True)
             log(f"balance ${fnum(bal.get('balance_dollars')):.2f}")
         while True:
-            if STOP_FILE.exists():
-                log("STOP_ACCEL file found — exiting." + (" WARNING: position still open!" if self.pos else ""))
+            if self.stop_file.exists():
+                log(f"{self.stop_file.name} file found — exiting."
+                    + (" WARNING: position still open!" if self.pos else ""))
                 return
             t0 = time.time()
             try:
@@ -288,7 +301,13 @@ class AccelBot:
         if not q:
             return "hold: no book"
         bid = q[p["side"]][0]
-        sv = None if v is None else (v if p["side"] == "yes" else -v)
+        flip = 1 if p["side"] == "yes" else -1
+        if a.exit_on == "accel":
+            sig = None if acc is None else acc * flip
+            trigger, label = 0.0, "accel0"
+        else:
+            sig = None if v is None else v * flip
+            trigger, label = a.exit_vel, "vel0"
         n = p["remaining"]
         net_pc = bid - p["entry"] - (p["entry_fee"] + order_fee(p["count"], bid)) / p["count"]
         reason = None
@@ -296,8 +315,8 @@ class AccelBot:
             reason = "stop"
         elif secs_left <= a.exit_before:
             reason = "time"
-        elif sv is not None and sv <= a.exit_vel and (a.min_profit is None or net_pc * 100 >= a.min_profit):
-            reason = "vel0"
+        elif sig is not None and sig <= trigger and (a.min_profit is None or net_pc * 100 >= a.min_profit):
+            reason = label
         if reason is None:
             return f"hold net {net_pc*100:+.1f}c"
         return self.exit(bid, n, reason)
@@ -333,7 +352,7 @@ class AccelBot:
                    entry_fee=p["entry_fee"], exit_fee=round(p["exit_fee"], 2), pnl=round(pnl, 4),
                    pnl_per_contract=round(pnl / p["count"], 4), held_s=round(time.time() - p["opened"]),
                    exit_reason=reason, entry_vel=p["vel"], entry_accel=p["accel"], mode=self.mode)
-        append_csv(TRADES_CSV, TRADE_FIELDS, row)
+        append_csv(self.trades_csv, TRADE_FIELDS, row)
         log(f"SELL {p['side'].upper()} @ {exit_px:.2f} ({reason})  P&L ${pnl:+.2f}  "
             f"({pnl / p['count'] * 100:+.1f}c/contract, held {row['held_s']}s)")
 
@@ -374,11 +393,12 @@ class AccelBot:
 # --------------------------------------------------------------------------
 # Report
 # --------------------------------------------------------------------------
-def report(last: int):
-    if not TRADES_CSV.exists():
-        sys.exit("No accel_trades.csv yet — no trade has completed. Entries only happen after minute 5 "
-                 "of a window on a fast, accelerating move. Check back later.")
-    rows = list(csv.DictReader(TRADES_CSV.open(newline="")))
+def report(profile: dict, last: int):
+    path = HERE / f"{profile['prefix']}_trades.csv"
+    if not path.exists():
+        sys.exit(f"No {path.name} yet — no trade has completed. Entries only happen after minute 5 "
+                 "of a window on a fast move. Check back later.")
+    rows = list(csv.DictReader(path.open(newline="")))
     if not rows:
         sys.exit("No trades yet.")
     pcs = [fnum(r["pnl_per_contract"]) for r in rows]
@@ -388,7 +408,7 @@ def report(last: int):
     ci = 1.96 * sd / math.sqrt(n)
     total = sum(pcs)
     days = sorted({r["open_local"][:10] for r in rows})
-    print(f"\nAccel bot — {n} trades over {len(days)} day(s)   mode: {', '.join(sorted({r['mode'] for r in rows}))}")
+    print(f"\n{profile['name'].capitalize()} — {n} trades over {len(days)} day(s)   mode: {', '.join(sorted({r['mode'] for r in rows}))}")
     print(f"  win rate          {sum(x > 0 for x in pcs) / n:6.1%}")
     print(f"  EV / contract     {ev*100:+6.2f}c  ±{ci*100:.1f}c")
     print(f"  total / contract  ${total:+.2f}")
@@ -417,16 +437,22 @@ def report(last: int):
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
-def main():
-    p = argparse.ArgumentParser(description="KXBTC15M acceleration scalper (demo by default).",
-                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+def main(profile_name: str = "accel", doc: str | None = None):
+    P = PROFILES[profile_name]
+    p = argparse.ArgumentParser(description=f"KXBTC15M {P['name']} (demo by default).",
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=doc or __doc__)
     p.add_argument("--key-id")
     p.add_argument("--key-file")
     p.add_argument("--contracts", type=int, default=10)
-    p.add_argument("--window", type=float, default=5, help="seconds per velocity window (default 5)")
-    p.add_argument("--vel-min", type=float, default=3.0, help="min velocity c/s to buy (default 3)")
-    p.add_argument("--exit-vel", type=float, default=0.0, help="sell when velocity <= this c/s (default 0)")
-    p.add_argument("--accel-min", type=float, default=None, help="optional min acceleration c/s^2 to buy (default off)")
+    p.add_argument("--window", type=float, default=P["window"],
+                   help=f"seconds per velocity window (default {P['window']:g})")
+    p.add_argument("--vel-min", type=float, default=P["vel_min"],
+                   help=f"min velocity c/s to buy (default {P['vel_min']:g})")
+    p.add_argument("--accel-min", type=float, default=P["accel_min"],
+                   help=f"min acceleration c/s^2 to buy (default {P['accel_min'] if P['accel_min'] is not None else 'off'})")
+    p.add_argument("--exit-on", choices=["accel", "vel"], default=P["exit_on"],
+                   help=f"sell when acceleration <= 0 or velocity <= --exit-vel (default {P['exit_on']})")
+    p.add_argument("--exit-vel", type=float, default=P["exit_vel"], help="with --exit-on vel: trigger c/s (default 0)")
     p.add_argument("--start-after", type=float, default=5, help="no entries before this minute of the window (default 5)")
     p.add_argument("--entry-cutoff", type=float, default=2, help="no entries with fewer minutes left (default 2)")
     p.add_argument("--exit-before", type=float, default=60, help="force sell with this many seconds left (default 60)")
@@ -434,8 +460,9 @@ def main():
     p.add_argument("--max-price", type=float, default=90, help="max ask in cents (default 90)")
     p.add_argument("--max-spread", type=float, default=2, help="max spread in cents (default 2)")
     p.add_argument("--stop-pct", type=float, default=20, help="stop-loss, %% of entry price (default 20)")
-    p.add_argument("--min-profit", type=float, default=None,
-                   help="optional min net c/contract before selling on vel<=0 (default off: sell at any P&L)")
+    p.add_argument("--min-profit", type=float, default=P["min_profit"],
+                   help=f"min net c/contract before the accel/vel sell fires "
+                        f"(default {P['min_profit'] if P['min_profit'] is not None else 'off: any P&L'})")
     p.add_argument("--slippage", type=float, default=1, help="live buy limit = ask + this many cents (default 1)")
     p.add_argument("--cooldown", type=float, default=20, help="seconds after an entry before the next (default 20)")
     p.add_argument("--max-per-window", type=int, default=3)
@@ -443,13 +470,13 @@ def main():
     p.add_argument("--max-trades-per-day", type=int, default=100)
     p.add_argument("--dry-run", action="store_true", help="paper trade: log only, never send orders")
     p.add_argument("--prod", action="store_true", help="REAL MONEY exchange (asks you to type PROD)")
-    p.add_argument("--report", action="store_true", help="print results from accel_trades.csv and exit")
+    p.add_argument("--report", action="store_true", help=f"print results from {P['prefix']}_trades.csv and exit")
     p.add_argument("--last", type=int, default=0, help="with --report: list the last N trades")
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args()
 
     if a.report:
-        report(a.last)
+        report(P, a.last)
         return
 
     host = DEMO_HOST
@@ -462,7 +489,7 @@ def main():
         sys.exit("Live trading needs a key ID (apiKey.txt / --key-id) and private key file (--key-file).")
     api = BotApi(key_id, None if a.dry_run else key_file, host)
     try:
-        AccelBot(api, a).run()
+        AccelBot(api, a, P).run()
     except KeyboardInterrupt:
         log("stopped (Ctrl+C).")
     except ApiError as e:
