@@ -19,3 +19,9 @@ latency_reports/
 vel_ticks_*.csv
 vel_trades*.csv
 STOP_VEL
+momo_*_archive.csv
+momo_chart.html
+strat_trades.csv
+strat_signals.csv
+strat_ticks_*.csv
+STOP_STRAT
