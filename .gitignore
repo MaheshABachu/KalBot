@@ -25,3 +25,12 @@ strat_trades.csv
 strat_signals.csv
 strat_ticks_*.csv
 STOP_STRAT
+web_password.txt
+momo_live_trades.csv
+momo_live_state.json
+scan.log
+ticks/
+*.tar.gz
+
+# local AI context (has VM IP / account details)
+CLAUDE.md

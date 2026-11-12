@@ -16,8 +16,8 @@ pays **$1** if right and **$0** if wrong, priced 1¢–99¢.
 |---|---|---|---|---|
 | **Strategies** | `kalshi_strat_bot.py` | `kalbot-strat` | Paper-trades **FINAL_TREND** and **SURGE_HOLD** side by side; records real quotes every second | FINAL_TREND ~11/day, +7.1¢/contract · SURGE_HOLD ~17/day, +6.0¢ |
 | **Momentum** | `kalshi_momo_bot.py` | `kalbot` | Late-window underdog momentum (original strategy) | ~17/day; +5.3¢ on candles, **−2.8¢** with realistic 1 s fills |
-| **Acceleration** | `kalshi_accel_bot.py` | `kalbot-accel` | Scalper: buys accelerating side, sells when acceleration fades | Experimental, no backtest |
-| **Velocity** | `kalshi_velocity_bot.py` | `kalbot-vel` | Scalper: buys side rising ≥3¢/s, sells when it stops | Experimental, no backtest |
+| **Acceleration** | `kalshi_accel_bot.py` | `kalbot-accel` | Scalper: buys accelerating side, sells when acceleration fades | **Retired 2026-11-10** |
+| **Velocity** | `kalshi_velocity_bot.py` | `kalbot-vel` | Scalper: buys side rising ≥3¢/s, sells when it stops | **Retired 2026-11-10** |
 
 Backtest numbers are optimistic — plan on **half**. Judge each bot at **~300 paper trades**.
 
@@ -29,6 +29,8 @@ Open the VM's browser SSH window, then:
 
 ```bash
 cd /opt/kalbot
+
+# Phone dashboard: see "Phone dashboard" below (http://<VM IP>:8080)
 
 # Everything at once (momo, accel, velocity)
 python3 kalbot_status.py            # add --watch to refresh every 10 s
@@ -66,6 +68,56 @@ Swap in `kalbot`, `kalbot-accel` or `kalbot-vel` for the other bots.
 `~/momo_chart.html` and open it in a browser. (Downloads from `/opt` fail.)
 
 ---
+
+## Phone dashboard (`kalbot_web.py`)
+
+A web page on the VM showing every bot (service up?, last quote, today / all-time P&L at 10 or
+60 contracts, win rate, EV ± noise, open position, running P&L line, recent trades). Refreshes
+itself every 15 s. Read-only — it only reads the bots' CSV logs. Password protected.
+
+**One-time setup** (VM browser SSH; upload `kalbot_web.py` first):
+```bash
+cp ~/kalbot_web.py /opt/kalbot/
+cd /opt/kalbot
+# pick your own password (8+ characters); typing is hidden
+read -s -p "Dashboard password: " PW; echo "$PW" > web_password.txt; unset PW; chmod 600 web_password.txt
+
+sudo tee /etc/systemd/system/kalbot-web.service > /dev/null <<'EOF'
+[Unit]
+Description=KalBot phone dashboard
+After=network-online.target
+
+[Service]
+User=kalbot
+WorkingDirectory=/opt/kalbot
+ExecStart=/usr/bin/python3 -u kalbot_web.py --port 8080
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now kalbot-web
+curl -s -o /dev/null -w "%{http_code}\n" localhost:8080/    # 401 = running, wants the password
+```
+
+**Open port 8080 in the Google Cloud firewall** (once). Cloud Console → `>_` icon at top right
+(Cloud Shell), then:
+```bash
+gcloud compute firewall-rules create kalbot-web --project <PROJECT_ID> \
+  --allow tcp:8080 --target-tags kalbot-web --description "KalBot dashboard"
+gcloud compute instances add-tags kalbot --zone <ZONE> --project <PROJECT_ID> --tags kalbot-web
+gcloud compute instances describe kalbot --zone <ZONE> --project <PROJECT_ID> \
+  --format="get(networkInterfaces[0].accessConfigs[0].natIP)"     # prints the VM's external IP
+```
+On your phone open `http://<that IP>:8080`, enter any user name + your password, then
+"Add to Home Screen" so it opens like an app. The external IP can change if the VM is stopped
+and started — re-run the last command to get the new one.
+
+Note: plain `http`, so the password and page travel unencrypted. It only shows paper results,
+but don't reuse an important password. Change it: edit `web_password.txt`, then
+`sudo systemctl restart kalbot-web`. Turn it off: `sudo systemctl disable --now kalbot-web`.
 
 ## Running the bots
 
@@ -118,6 +170,49 @@ sudo systemctl disable kalbot-strat    # don't start on reboot
 Each bot also stops cleanly if its kill file appears in `/opt/kalbot`:
 `STOP_STRAT`, `STOP` (momo), `STOP_ACCEL`, `STOP_VEL` — e.g. `touch STOP_STRAT`.
 Delete the file before starting the bot again (systemd will keep restarting it otherwise).
+
+### Momentum bot with REAL money (`kalbot` service)
+
+Live orders use Kalshi's V2 order endpoint (`POST /portfolio/events/orders`; the old
+`/portfolio/orders` returns HTTP 410). Tested on demo 2026-11-11.
+
+1. On kalshi.com (the real site, not demo): deposit money, then Account → API Keys → create a key.
+   Save the **key ID** and the downloaded **private key file**. Demo keys do not work on prod.
+2. Browser SSH → **Upload file**: `kalshi_trade.py`, `kalshi_momo_bot.py`, `kalbot_web.py`, the key file.
+3. Install them (replace `KEYFILE` and `KEYID`):
+   ```bash
+   cd /opt/kalbot
+   cp ~/kalshi_trade.py ~/kalshi_momo_bot.py ~/kalbot_web.py .
+   cp ~/KEYFILE prod.key
+   chmod 600 prod.key
+   echo KEYID > apiKey.txt
+   ```
+4. Test by hand (type `PROD`, check the balance line, then Ctrl+C):
+   ```bash
+   sudo systemctl stop kalbot
+   python3 kalshi_momo_bot.py --prod --risk-pct 3 --max-daily-loss 4
+   ```
+5. Switch the service from paper to live:
+   ```bash
+   S=/etc/systemd/system/kalbot.service
+   sudo sed -i 's/--prod --dry-run/--prod --risk-pct 3 --max-daily-loss 4 --yes-real-money/' $S
+   grep ExecStart $S
+   sudo systemctl daemon-reload
+   sudo systemctl restart kalbot kalbot-web
+   journalctl -u kalbot -n 20
+   ```
+   The service has no keyboard, so `--yes-real-money` replaces typing `PROD`.
+6. Emergency stop: `touch /opt/kalbot/STOP` or `sudo systemctl stop kalbot`.
+   Back to paper: `sudo sed -i 's/--risk-pct 3 --max-daily-loss 4 --yes-real-money/--dry-run/' $S`,
+   then `daemon-reload` and `restart` again.
+
+Live settings: `--risk-pct 3` = 3% of **cash** per trade, re-read before every order
+(at least 1 contract; $40 → 2–3 contracts at 30–50¢). `--max-daily-loss 4` = no new trades
+for the rest of the day after −$4 (unsettled trades count as fully lost). `--min-balance 5` = stop
+under $5 cash. `--max-contracts 50` = hard cap. Real trades → `momo_live_trades.csv`, cost and fees
+from Kalshi's fills; the dashboard shows them in a separate **Momentum LIVE ($)** card in real
+dollars. The paper Momentum card keeps scoring the same signals at ask+1¢, so you can compare the
+two directly.
 
 **Clear out old momo logs** (e.g. results from a buggy version):
 ```bash

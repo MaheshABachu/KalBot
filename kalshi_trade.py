@@ -133,6 +133,54 @@ def fnum(x, default=0.0) -> float:
         return default
 
 
+# --------------------------------------------------------------------------
+# Orders (V2). The legacy POST /portfolio/orders now returns
+# HTTP 410 deprecated_v1_order_endpoint. V2 orders live on the YES book only:
+#   buy YES  = bid at P        sell YES = ask at P
+#   buy NO   = ask at 1 - P    sell NO  = bid at 1 - P   (P = the NO price)
+# --------------------------------------------------------------------------
+ORDER_V2 = "/portfolio/events/orders"
+
+
+def order_v2(api: "Kalshi", ticker: str, side: str, action: str, count: int, price: float,
+             tif: str = "immediate_or_cancel", reduce_only: bool = False,
+             client_order_id: str | None = None) -> dict:
+    """Send one V2 order. side = 'yes'/'no', action = 'buy'/'sell', price = that
+    side's price in dollars. Returns Kalshi's raw response (order_id,
+    fill_count, remaining_count, average_fee_paid, ...)."""
+    book_side = "bid" if (side == "yes") == (action == "buy") else "ask"
+    yes_px = price if side == "yes" else 1 - price
+    body: dict = {
+        "ticker": ticker,
+        "client_order_id": client_order_id or str(uuid.uuid4()),
+        "side": book_side,
+        "count": f"{count:.2f}",
+        "price": f"{yes_px:.4f}",
+        "time_in_force": tif,
+        "self_trade_prevention_type": "taker_at_cross",
+    }
+    if reduce_only:
+        body["reduce_only"] = True
+    return api.post(ORDER_V2, body)
+
+
+def fills_summary(api: "Kalshi", side: str, order_id: str | None = None, ticker: str | None = None,
+                  min_ts: int | None = None) -> dict:
+    """Real fills from Kalshi, priced from `side`'s point of view:
+    {'filled': contracts, 'cost': dollars paid, 'fees': dollars, 'n': fill count}."""
+    resp = api.get("/portfolio/fills", {"order_id": order_id, "ticker": ticker, "min_ts": min_ts,
+                                         "limit": 200}, auth=True)
+    filled = cost = fees = 0.0
+    fills = resp.get("fills") or []
+    for f in fills:
+        c = fnum(f.get("count_fp"))
+        px = fnum(f.get("yes_price_dollars") if side == "yes" else f.get("no_price_dollars"))
+        filled += c
+        cost += c * px
+        fees += fnum(f.get("fee_cost"))
+    return {"filled": filled, "cost": round(cost, 4), "fees": round(fees, 4), "n": len(fills)}
+
+
 def current_market(api: Kalshi) -> dict:
     """The KXBTC15M market whose 15-minute window contains 'now'."""
     now = datetime.now(timezone.utc)
@@ -231,18 +279,6 @@ def cmd_trade(api: Kalshi, args) -> None:
             sys.exit(f"No usable {key.replace('_dollars', '')} right now ({m.get(key)}); pass --price.")
 
     tif = "good_till_canceled" if args.rest else "immediate_or_cancel"
-    order = {
-        "ticker": ticker,
-        "action": action,
-        "side": side,
-        "count": count,
-        f"{side}_price_dollars": f"{price:.4f}",
-        "time_in_force": tif,
-        "client_order_id": str(uuid.uuid4()),
-        "exchange_index": m.get("exchange_index", -1),
-    }
-    if action == "sell":
-        order["reduce_only"] = True
 
     est = price * count
     print(f"\nOrder  : {action.upper()} {count} {side.upper()} @ ${price:.4f}  "
@@ -252,15 +288,14 @@ def cmd_trade(api: Kalshi, args) -> None:
         print("Cancelled.")
         return
 
-    resp = api.post("/portfolio/orders", order)
-    o = resp.get("order", resp)
-    filled = fnum(o.get("fill_count_fp"))
-    print(f"\nStatus : {o.get('status')}   order_id {o.get('order_id')}")
-    print(f"Filled : {filled:g} / {count}   remaining {fnum(o.get('remaining_count_fp')):g}")
-    fees = fnum(o.get("taker_fees_dollars")) + fnum(o.get("maker_fees_dollars"))
-    cost = fnum(o.get("taker_fill_cost_dollars")) + fnum(o.get("maker_fill_cost_dollars"))
+    o = order_v2(api, ticker, side, action, count, price, tif=tif, reduce_only=(action == "sell"))
+    filled = fnum(o.get("fill_count"))
+    print(f"\nOrder  : {o.get('order_id')}")
+    print(f"Filled : {filled:g} / {count}   remaining {fnum(o.get('remaining_count')):g}")
     if filled:
-        print(f"Cost   : ${cost:.4f}  fees ${fees:.4f}")
+        f = fills_summary(api, side, order_id=o.get("order_id"))
+        print(f"Cost   : ${f['cost']:.4f}  fees ${f['fees']:.4f}  ({f['n']} fills; "
+              f"Kalshi avg fee/ct {o.get('average_fee_paid')})")
     if args.verbose:
         print(json.dumps(o, indent=2))
 

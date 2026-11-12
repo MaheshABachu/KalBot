@@ -117,7 +117,42 @@ def simulate(m: dict, quotes: list, a) -> dict | None:
                 return dict(base, filled=False)
             won = m["result"] == side
             pnl = (1 if won else 0) - fill - fee_pc(fill, a.contracts)
-            return dict(base, filled=True, fill=fill, won=won, pnl=pnl)
+            out = dict(base, filled=True, fill=fill, won=won, pnl=pnl, stopped=False, hold_pnl=pnl)
+            if a.stop_pct:
+                stop_out(m, quotes, a, out, side, fill, tf)
+            return out
+    return None
+
+
+def stop_out(m, quotes, a, out, side, fill, tf):
+    """Stop-loss: at each poll after the fill, if the side's bid <= fill * (1 - stop_pct%),
+    sell IOC at bid - slip (filled --delay s later at that moment's bid if still >= limit;
+    otherwise retry next poll). Optional --flip: then buy the other side IOC at ask + slip."""
+    trigger = fill * (1 - a.stop_pct / 100)
+    t = tf + a.poll
+    while t < 900 - a.stop_stop:
+        q = quotes[t]
+        if q is not None and side_q(q, side)[0] <= trigger + 1e-9:
+            bid = side_q(q, side)[0]
+            limit = round(bid - a.slip / 100, 2)
+            tx = min(t + a.delay, 899)
+            qx = quotes[tx]
+            sell = side_q(qx, side)[0] if qx else None
+            if sell is not None and sell >= limit - 1e-9 and sell > 0:
+                pnl = sell - fill - fee_pc(fill, a.contracts) - fee_pc(sell, a.contracts)
+                out.update(stopped=True, sell=sell, stop_left=900 - t, pnl=pnl, won=False)
+                if a.flip:
+                    other = "no" if side == "yes" else "yes"
+                    oask = side_q(qx, other)[1]
+                    olim = round(oask + a.slip / 100, 2)
+                    ty = min(tx + a.delay, 899)
+                    qy = quotes[ty]
+                    ofill = side_q(qy, other)[1] if qy else None
+                    if ofill is not None and ofill <= olim + 1e-9 and ofill < 1:
+                        fpnl = (1 if m["result"] == other else 0) - ofill - fee_pc(ofill, a.contracts)
+                        out.update(flip_fill=ofill, flip_pnl=fpnl, pnl=pnl + fpnl)
+                return
+        t += a.poll
     return None
 
 
@@ -152,6 +187,10 @@ def main():
     ap.add_argument("--slip", type=float, default=1, help="IOC limit = ask + this (cents)")
     ap.add_argument("--contracts", type=int, default=10)
     ap.add_argument("--list", type=int, default=0, help="print the last N trades")
+    ap.add_argument("--stop-pct", type=float, default=0,
+                    help="sell when the side's bid falls this %% below the fill (0 = hold, live bot: 50)")
+    ap.add_argument("--stop-stop", type=int, default=0, help="no stop-loss sells in the last N seconds")
+    ap.add_argument("--flip", action="store_true", help="after a stop-loss sell, buy the other side")
     a = ap.parse_args()
 
     if not DATASET.exists():
@@ -175,6 +214,20 @@ def main():
     print(f"signals {len(trades) + misses}, filled {len(trades)} (~{len(trades)/days:.1f}/day), "
           f"IOC misses {misses} (ask jumped past limit before fill)\n")
     summarize(trades, "ALL")
+    if a.stop_pct:
+        st = [t for t in trades if t["stopped"]]
+        print(f"  stop-loss {a.stop_pct:g}%: {len(st)} trades stopped out")
+        if st:
+            saved = sum(t["pnl"] - t["hold_pnl"] for t in st) / len(st)
+            would_win = sum(t["hold_pnl"] > 0 for t in st)
+            print(f"    of those, {would_win} would have WON if held; avg effect per stopped trade "
+                  f"{saved*100:+.1f}c (vs holding)")
+            if a.flip:
+                fl = [t for t in st if "flip_pnl" in t]
+                if fl:
+                    print(f"    flips filled {len(fl)}/{len(st)}, flip leg alone EV "
+                          f"{sum(t['flip_pnl'] for t in fl)/len(fl)*100:+.1f}c, "
+                          f"win {sum(t['flip_pnl'] > 0 for t in fl)}/{len(fl)}")
     half = len(trades) // 2
     summarize(trades[:half], "first half")
     summarize(trades[half:], "second half")

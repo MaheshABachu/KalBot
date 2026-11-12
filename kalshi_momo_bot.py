@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """
+
+
 kalshi_momo_bot.py — Late-window momentum bot for Kalshi's BTC 15-minute
 up/down markets (series KXBTC15M). DEMO exchange by default.
 
@@ -10,7 +12,14 @@ With 5 to 2 minutes left in a window, if one side (YES or NO):
   * has a bid/ask spread of 2c or less, and
   * its mid price rose by more than 5c over the last 3 minutes,
 buy it with an immediate-or-cancel limit at ask + 1c, and hold to settlement.
-At most one trade per window. No stop-loss.
+At most one trade per window.
+
+Stop-loss (--stop-pct, default 50): if the side's best bid falls to half the
+average fill price or less (bought at 40c -> bid <= 20c), sell the whole
+position IOC at bid - 1c (reduce-only). A partial/missed sell is retried every
+poll until the window closes. --stop-pct 0 = hold to settlement as before.
+Backtest (momo_backtest.py --stop-pct 50): +0.7c/contract vs holding; small,
+within noise. A position bought before a bot restart is not watched.
 
 Backtest: ~17.6 trades/day, ~47% win at ~40c entry, +4c/contract after fees
 with 1c slippage. One month of data — treat as unproven.
@@ -35,7 +44,16 @@ Stop: Ctrl+C, or create a file named STOP in this folder (bot exits cleanly).
 Logs
 ----
   momo_signals.csv : every signal the bot saw (traded or not, and why)
-  momo_trades.csv  : every order sent, fill, and settled P&L
+  momo_trades.csv  : every DEMO order sent, fill, and settled P&L
+  momo_live_trades.csv : same for REAL-MONEY (--prod) orders; P&L from Kalshi fills
+  momo_live_state.json : last known real balance (read by kalbot_web.py)
+
+Live (real money)
+-----------------
+  python kalshi_momo_bot.py --prod --risk-pct 3 --max-daily-loss 4 --yes-real-money
+--risk-pct N buys floor(cash * N% / (limit + 2c)) contracts (at least 1),
+re-reading the real cash balance before every order. Orders use Kalshi's V2
+endpoint (POST /portfolio/events/orders), IOC at ask + 1c.
 """
 
 from __future__ import annotations
@@ -49,21 +67,23 @@ import re
 import sys
 import time
 import urllib.error
-import uuid
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
-from kalshi_trade import DEMO_HOST, SERIES, Kalshi, fnum, parse_ts
+from kalshi_trade import DEMO_HOST, SERIES, Kalshi, fills_summary, fnum, order_v2, parse_ts
 
 HERE = Path(__file__).resolve().parent
 SIGNALS_CSV = HERE / "momo_signals.csv"
-TRADES_CSV = HERE / "momo_trades.csv"
+TRADES_CSV = HERE / "momo_trades.csv"          # demo; main() switches to LIVE_TRADES_CSV with --prod
+LIVE_TRADES_CSV = HERE / "momo_live_trades.csv"
+LIVE_STATE = HERE / "momo_live_state.json"
 STOP_FILE = HERE / "STOP"
 PROD_HOST = "https://api.elections.kalshi.com"
 
 TRADE_FIELDS = ["time_local", "ticker", "side", "seconds_left", "ask", "limit", "mom_cents",
-                "count", "filled", "cost", "fees", "order_id", "status", "result", "pnl", "settled_local"]
+                "count", "filled", "cost", "fees", "order_id", "status", "result", "pnl", "settled_local",
+                "balance_before", "fill_source", "stop_count", "stop_proceeds", "stop_fees", "stop_local", "bot_pnl", "pnl_source"]
 SIGNAL_FIELDS = ["time_local", "ticker", "side", "seconds_left", "bid", "ask", "spread_cents",
                  "mom_cents", "action", "bid_size", "ask_size"]
 
@@ -236,6 +256,58 @@ def mid_change(hist: deque, t: float, lookback: float) -> float | None:
     return hist[-1][1] - past[1]
 
 
+def ticker_fills(api: BotApi, ticker: str) -> list[dict]:
+    out, cursor = [], None
+    while True:
+        r = api.get("/portfolio/fills", {"ticker": ticker, "limit": 200, "cursor": cursor}, auth=True)
+        out += r.get("fills") or []
+        cursor = r.get("cursor")
+        if not cursor:
+            return out
+
+
+def kalshi_pnl(api: BotApi, ticker: str, result: str) -> tuple[float, int]:
+    """Real P&L in dollars on one market from ALL of this account's fills on it (bot orders,
+    stop-loss sells and anything placed by hand), settled at `result`. Returns (pnl, fills).
+    Every fill is a YES-book trade: book_side 'bid' = +YES (or -NO), 'ask' = -YES (or +NO),
+    so P&L = sum(+/-count * (settle - yes_price)) - fees, settle = 1 if YES won else 0."""
+    settle = 1.0 if result == "yes" else 0.0
+    pnl = 0.0
+    fills = ticker_fills(api, ticker)
+    for f in fills:
+        c, y = fnum(f.get("count_fp")), fnum(f.get("yes_price_dollars"))
+        bs = f.get("book_side")
+        if bs not in ("bid", "ask"):  # very old fills: plain side/action
+            bs = "bid" if (f.get("side") == "yes") == (f.get("action") == "buy") else "ask"
+        pnl += (c if bs == "bid" else -c) * (settle - y) - fnum(f.get("fee_cost"))
+    return round(pnl, 4), len(fills)
+
+
+def reconcile(api: BotApi) -> None:
+    """Recompute every settled trade's P&L from Kalshi fills and rewrite the trades CSV."""
+    rows = load_trades()
+    fixed = 0
+    for t in rows:
+        if fnum(t.get("filled")) <= 0 or t.get("result") not in ("yes", "no"):
+            continue
+        try:
+            real, n = kalshi_pnl(api, t["ticker"], t["result"])
+        except ApiError as e:
+            print(f"{t['ticker']}: fills lookup failed ({e}); left as is")
+            continue
+        old = fnum(t.get("pnl"))
+        if not t.get("bot_pnl"):
+            t["bot_pnl"] = t.get("pnl")
+        t.update(pnl=real, pnl_source="kalshi")
+        flag = "" if abs(real - old) < 0.005 else f"   <-- was ${old:+.2f}"
+        fixed += bool(flag)
+        print(f"{t['time_local'][:16]}  {t['ticker']:<26} {t['side']:<3} {n:2d} fills  P&L ${real:+7.2f}{flag}")
+    rewrite_trades(rows)
+    tot = sum(fnum(t.get("pnl")) for t in rows if t.get("pnl") not in (None, ""))
+    print()
+    print(f"{fixed} trade(s) corrected. All-time real P&L ${tot:+.2f}. Wrote {TRADES_CSV.name}.")
+
+
 # --------------------------------------------------------------------------
 # Bot
 # --------------------------------------------------------------------------
@@ -247,10 +319,16 @@ class Bot:
         self.hist: deque = deque(maxlen=600)
         self.traded_tickers: set[str] = set()
         self.trades = load_trades()
+        if self.trades and list(self.trades[0].keys()) != TRADE_FIELDS:
+            rewrite_trades(self.trades)  # upgrade an older CSV header (new stop-loss columns)
+        self.pos: dict | None = None  # open position this window: {row, side, left, trigger} (or dry-run sim)
         for t in self.trades:
             self.traded_tickers.add(t["ticker"])
         self.last_settle_check = 0.0
         self.last_status = 0.0
+        self.last_bal = (0.0, 0.0)  # (dollars, unix time) of the last successful balance read
+        self.last_total = 0.0       # all shards together
+        self.shard = 2              # exchange_index of KXBTC15M (crypto); refreshed from each market
 
     # ---------- risk ----------
     def today_pnl_and_count(self) -> tuple[float, int]:
@@ -278,10 +356,15 @@ class Bot:
         mode = "DRY-RUN (no orders)" if self.a.dry_run else ("PROD" if self.a.prod else "DEMO")
         log(f"momo bot starting — {mode}, {self.a.contracts} contracts/trade, "
             f"entry {self.a.min_price:.0f}-{self.a.max_price:.0f}c, {self.a.min_left}-{self.a.max_left} min left, "
-            f"mom >{self.a.mom_cents:.0f}c/{self.a.lookback}s, daily loss cap ${self.a.max_daily_loss:.0f}")
+            f"mom >{self.a.mom_cents:.0f}c/{self.a.lookback}s, daily loss cap ${self.a.max_daily_loss:.0f}, "
+            + (f"stop-loss at -{self.a.stop_pct:g}%" if self.a.stop_pct else "no stop-loss"))
         if not self.a.dry_run:
-            bal = self.api.get("/portfolio/balance", auth=True)
-            log(f"balance ${fnum(bal.get('balance_dollars', fnum(bal.get('balance')) / 100)):.2f}")
+            usable = self.balance()
+            log(f"balance ${usable:.2f} on exchange #{self.shard} (total ${self.last_total:.2f})"
+                + (f", sizing {self.a.risk_pct:g}% of it per trade" if self.a.risk_pct else ""))
+            if usable < self.a.min_balance <= self.last_total:
+                log(f"WARNING: orders here only use exchange #{self.shard} cash. Move money to it at "
+                    f"kalshi.com/account/exchange-indexes or every order fails 'insufficient balance'.")
         while True:
             if STOP_FILE.exists():
                 log("STOP file found — exiting.")
@@ -304,6 +387,8 @@ class Bot:
                 time.sleep(5)
                 return
             self.ticker, self.close, self.market = m["ticker"], parse_ts(m["close_time"]), m
+            if m.get("exchange_index") is not None:
+                self.shard = int(m["exchange_index"])
             self.hist.clear()
             seed_history(self.api, m, self.hist)
             log(f"new window {self.ticker} closes {self.close.astimezone().strftime('%H:%M')} "
@@ -325,6 +410,8 @@ class Bot:
             log(f"{self.ticker} {secs_left/60:4.1f}m left  {qs}  today: {n} trades, P&L ${pnl:+.2f}")
             self.last_status = t
 
+        if q and self.pos and self.pos["ticker"] == self.ticker and self.a.stop_pct:
+            self.check_stop(q, secs_left)
         if not q or self.ticker in self.traded_tickers:
             return
         if not (self.a.min_left * 60 <= secs_left <= self.a.max_left * 60):
@@ -355,40 +442,172 @@ class Bot:
             self.enter(m, side, ask, mom, secs_left, sig)
             return
 
+    # ---------- money ----------
+    def balance(self) -> float:
+        """Cash in dollars that orders on this market can use. Kalshi keeps cash per exchange
+        shard (`exchange_index`; KXBTC15M = 2) and API orders only draw on the market's own
+        shard; deposits land on shard 0. Also saves {balance, total} for the dashboard on prod."""
+        try:
+            bal = self.api.get("/portfolio/balance", auth=True)
+        except ApiError:  # balance is rate-limited to ~1 call/s: reuse a recent value
+            if time.time() - self.last_bal[1] < 900:
+                return self.last_bal[0]
+            raise
+        total = fnum(bal.get("balance_dollars"), fnum(bal.get("balance")) / 100)
+        shards = {int(b.get("exchange_index", -1)): fnum(b.get("balance"))
+                  for b in bal.get("balance_breakdown") or []}
+        usd = shards.get(self.shard, 0.0) if shards else total
+        self.last_bal = (usd, time.time())
+        self.last_total = total
+        if self.a.prod:
+            try:
+                LIVE_STATE.write_text(json.dumps({"balance": round(usd, 2), "total": round(total, 2),
+                                                  "exchange_index": self.shard, "updated": time.time(),
+                                                  "risk_pct": self.a.risk_pct}), encoding="utf-8")
+            except OSError:
+                pass
+        return usd
+
+    def size(self, limit: float) -> tuple[int, float | None, str]:
+        """(contracts, cash balance, reason when 0). Fixed --contracts unless --risk-pct is set."""
+        if not self.a.risk_pct:
+            return self.a.contracts, None, ""
+        try:
+            bal = self.balance()
+        except ApiError as e:
+            return 0, None, f"balance unavailable ({e})"[:120]
+        if bal < self.a.min_balance:
+            if self.last_total >= self.a.min_balance:
+                return 0, bal, (f"only ${bal:.2f} on exchange #{self.shard} (total ${self.last_total:.2f}); move cash "
+                                f"there at kalshi.com/account/exchange-indexes")
+            return 0, bal, f"cash ${bal:.2f} below --min-balance ${self.a.min_balance:.2f}"
+        per = limit + 0.02  # price + ~2c fee
+        n = min(max(1, int(bal * self.a.risk_pct / 100 / per)), self.a.max_contracts)
+        if n * per > bal:
+            return 0, bal, f"can't afford {n} @ {limit:.2f} with ${bal:.2f}"
+        return n, bal, ""
+
     # ---------- orders ----------
     def enter(self, m, side, ask, mom, secs_left, sig):
         limit = min(round(ask + self.a.slippage / 100, 2), round(self.a.max_price / 100 + self.a.slippage / 100, 2))
         self.traded_tickers.add(self.ticker)  # one attempt per window, filled or not
-        log(f"SIGNAL {self.ticker} BUY {self.a.contracts} {side.upper()} ask {ask:.2f} limit {limit:.2f} "
+        if self.a.dry_run:
+            log(f"SIGNAL {self.ticker} BUY {side.upper()} ask {ask:.2f} limit {limit:.2f} "
+                f"mom +{mom*100:.1f}c, {secs_left/60:.1f}m left (dry run)")
+            append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action="dry-run: would buy"))
+            self.pos = dict(ticker=self.ticker, side=side, row=None, left=self.a.contracts,
+                            trigger=round(limit * (1 - self.a.stop_pct / 100), 4), sig=sig)
+            return
+        count, bal, why = self.size(limit)
+        if not count:
+            log(f"signal {side.upper()} @ {ask:.2f} skipped - {why}")
+            append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"skip: {why}"))
+            return
+        log(f"SIGNAL {self.ticker} BUY {count} {side.upper()} ask {ask:.2f} limit {limit:.2f} "
             f"mom +{mom*100:.1f}c, {secs_left/60:.1f}m left")
         row = dict(time_local=stamp(), ticker=self.ticker, side=side, seconds_left=round(secs_left), ask=ask,
-                   limit=limit, mom_cents=round(mom * 100, 1), count=self.a.contracts)
-        if self.a.dry_run:
-            append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action="dry-run: would buy"))
-            return
-        order = {
-            "ticker": self.ticker, "action": "buy", "side": side, "count": self.a.contracts,
-            f"{side}_price_dollars": f"{limit:.4f}", "time_in_force": "immediate_or_cancel",
-            "client_order_id": str(uuid.uuid4()), "exchange_index": m.get("exchange_index", -1),
-        }
+                   limit=limit, mom_cents=round(mom * 100, 1), count=count,
+                   balance_before="" if bal is None else round(bal, 2))
+        sent = int(time.time()) - 5
+        o, oid, err = {}, "", ""
         try:
-            resp = self.api.post("/portfolio/orders", order)
+            o = order_v2(self.api, self.ticker, side, "buy", count, limit)
+            oid = o.get("order_id", "")
         except ApiError as e:
-            log(f"order failed: {e}")
-            append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"order error: {e}"[:200]))
+            # A timeout may still have reached the exchange: look for fills before assuming nothing happened.
+            err = str(e)
+            log(f"order failed: {err}")
+        want = fnum(o.get("fill_count")) if not err else 0.0
+        f = None
+        for _ in range(3):  # fills can show up a moment after the order response
+            try:
+                f = (fills_summary(self.api, side, order_id=oid) if oid
+                     else fills_summary(self.api, side, ticker=self.ticker, min_ts=sent))
+            except ApiError as e:
+                log(f"fills lookup failed: {e}")
+                f = None
+            if err:
+                if f and f["filled"] > 0:
+                    break  # the "failed" order did reach the exchange
+            elif f and f["filled"] >= want - 1e-9:
+                break      # fills match what the order says (also true for an IOC that filled 0)
+            time.sleep(1)
+        if f and f["filled"] > 0:
+            filled, cost, fees, src = f["filled"], f["cost"], f["fees"], "fills"
+        else:  # fall back to the order response (averages are per contract)
+            filled = want
+            cost = round(filled * limit, 4)  # conservative: assume we paid the limit
+            fees = round(filled * fnum(o.get("average_fee_paid")), 4)
+            src = "order-response" if filled else ""
+        if err and not filled:
+            append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"order error: {err}"[:200]))
             return
-        o = resp.get("order", resp)
-        filled = fnum(o.get("fill_count_fp", o.get("fill_count")))
-        cost = fnum(o.get("taker_fill_cost_dollars")) + fnum(o.get("maker_fill_cost_dollars"))
-        fees = fnum(o.get("taker_fees_dollars")) + fnum(o.get("maker_fees_dollars"))
-        row.update(filled=filled, cost=round(cost, 4), fees=round(fees, 4),
-                   order_id=o.get("order_id"), status=o.get("status"))
-        self.trades.append(row)
-        append_csv(TRADES_CSV, TRADE_FIELDS, row)
-        append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"ordered: filled {filled:g}/{self.a.contracts}"))
-        log(f"  -> {o.get('status')}  filled {filled:g}/{self.a.contracts}  cost ${cost:.2f}  fees ${fees:.2f}")
+        row.update(filled=filled, cost=round(cost, 4), fees=round(fees, 4), order_id=oid,
+                   status="error-but-filled" if err else ("filled" if filled else "no fill"), fill_source=src)
+        if filled:
+            self.trades.append(row)
+            append_csv(TRADES_CSV, TRADE_FIELDS, row)
+            self.pos = dict(ticker=self.ticker, side=side, row=row, left=filled,
+                            trigger=round(cost / filled * (1 - self.a.stop_pct / 100), 4), sig=sig)
+        append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"ordered: filled {filled:g}/{count}"))
+        avg = cost / filled if filled else 0.0
+        log(f"  -> filled {filled:g}/{count}  avg {avg:.3f}  cost ${cost:.2f}  fees ${fees:.2f}  "
+            f"[{src or 'IOC missed'}]")
         if self.a.verbose:
             print(json.dumps(o, indent=2))
+
+    def check_stop(self, q, secs_left):
+        """Stop-loss: sell what is left of this window's position once its bid <= trigger."""
+        p = self.pos
+        side = p["side"]
+        bid = q[side][0]
+        if p["left"] <= 0 or bid > p["trigger"] + 1e-9:
+            return
+        limit = max(round(bid - self.a.slippage / 100, 2), 0.01)
+        if self.a.dry_run:
+            log(f"STOP-LOSS {self.ticker} {side.upper()} bid {bid:.2f} <= {p['trigger']:.2f} "
+                f"-> would sell {p['left']:g} @ {limit:.2f} (dry run)")
+            append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(p["sig"], time_local=stamp(), seconds_left=round(secs_left),
+                                                         bid=bid, ask=q[side][1],
+                                                         action=f"dry-run: stop-loss would sell @ {bid:.2f}"))
+            p["left"] = 0
+            return
+        count = int(round(p["left"]))
+        log(f"STOP-LOSS {self.ticker} {side.upper()} bid {bid:.2f} <= {p['trigger']:.2f}: "
+            f"selling {count} @ {limit:.2f}")
+        try:
+            o = order_v2(self.api, self.ticker, side, "sell", count, limit, reduce_only=True)
+        except ApiError as e:
+            log(f"stop-loss sell failed (retry next poll): {e}")
+            return
+        oid, want = o.get("order_id", ""), fnum(o.get("fill_count"))
+        f = None
+        for _ in range(3):
+            try:
+                f = fills_summary(self.api, side, order_id=oid) if oid else None
+            except ApiError as e:
+                log(f"fills lookup failed: {e}")
+            if not oid or (f and f["filled"] >= want - 1e-9):
+                break
+            time.sleep(1)
+        if f and f["filled"] > 0:
+            sold, proceeds, fees = f["filled"], f["cost"], f["fees"]
+        else:
+            sold = want
+            proceeds = round(sold * limit, 4)  # conservative: assume we got the limit
+            fees = round(sold * fnum(o.get("average_fee_paid")), 4)
+        if not sold:
+            log("  -> stop-loss sell missed (bid moved); retry next poll")
+            return
+        r = p["row"]
+        r.update(stop_count=round(fnum(r.get("stop_count")) + sold, 4),
+                 stop_proceeds=round(fnum(r.get("stop_proceeds")) + proceeds, 4),
+                 stop_fees=round(fnum(r.get("stop_fees")) + fees, 4), stop_local=stamp())
+        p["left"] = round(p["left"] - sold, 4)
+        rewrite_trades(self.trades)
+        loss = fnum(r["stop_proceeds"]) - fnum(r["stop_fees"]) - fnum(r["cost"]) * fnum(r["stop_count"]) / fnum(r["filled"])
+        log(f"  -> sold {sold:g} @ {proceeds / sold:.3f}  fees ${fees:.2f}  ({p['left']:g} left)  "
+            f"locked-in ${loss:+.2f} before entry fees")
 
     def settle_pending(self):
         changed = False
@@ -402,9 +621,19 @@ class Bot:
             res = mk.get("result")
             if res not in ("yes", "no"):
                 continue
-            payout = fnum(t["filled"]) if res == t["side"] else 0.0
-            pnl = payout - fnum(t["cost"]) - fnum(t["fees"])
-            t.update(result=res, pnl=round(pnl, 4), settled_local=stamp())
+            held = fnum(t["filled"]) - fnum(t.get("stop_count"))  # contracts not sold by the stop-loss
+            payout = held if res == t["side"] else 0.0
+            pnl = (payout + fnum(t.get("stop_proceeds")) - fnum(t.get("stop_fees"))
+                   - fnum(t["cost"]) - fnum(t["fees"]))
+            t.update(result=res, pnl=round(pnl, 4), bot_pnl=round(pnl, 4), pnl_source="bot", settled_local=stamp())
+            try:  # Kalshi's own fills are the truth (also catches trades placed by hand)
+                real, _ = kalshi_pnl(self.api, t["ticker"], res)
+                if abs(real - pnl) >= 0.005:
+                    log(f"  Kalshi fills say ${real:+.2f} on {t['ticker']} (bot counted ${pnl:+.2f}; manual trade?)")
+                pnl = real
+                t.update(pnl=real, pnl_source="kalshi")
+            except ApiError as e:
+                log(f"  fills lookup failed, using bot's own P&L: {e}")
             changed = True
             day_pnl, n = self.today_pnl_and_count()
             log(f"SETTLED {t['ticker']} {t['side'].upper()} -> {res.upper()}  P&L ${pnl:+.2f}  "
@@ -433,7 +662,17 @@ def main():
     p.add_argument("--max-spread", type=float, default=2, help="max bid/ask spread in cents (default 2)")
     p.add_argument("--slippage", type=float, default=1, help="limit = ask + this many cents (default 1)")
     p.add_argument("--poll", type=float, default=3, help="seconds between quote polls (default 3)")
+    p.add_argument("--stop-pct", type=float, default=50,
+                   help="sell when the bid falls this %% below the fill price (default 50; 0 = hold)")
+    p.add_argument("--risk-pct", type=float, default=0,
+                   help="size each trade at this %% of the real cash balance (overrides --contracts)")
+    p.add_argument("--min-balance", type=float, default=5, help="stop buying if cash is below $X (default 5)")
+    p.add_argument("--max-contracts", type=int, default=50, help="hard cap per order with --risk-pct (default 50)")
+    p.add_argument("--yes-real-money", action="store_true",
+                   help="skip the 'type PROD' prompt (needed under systemd, which has no keyboard)")
     p.add_argument("--dry-run", action="store_true", help="log signals only, never send orders")
+    p.add_argument("--reconcile", action="store_true",
+                   help="recompute every settled trade's P&L from Kalshi fills (fixes manual trades), then exit")
     p.add_argument("--prod", action="store_true", help="REAL MONEY exchange (asks you to type PROD)")
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args()
@@ -443,9 +682,11 @@ def main():
         if a.dry_run:
             host = PROD_HOST
         else:
-            if input("REAL MONEY. Type PROD to continue: ").strip() != "PROD":
+            if not (a.yes_real_money or a.reconcile) and input("REAL MONEY. Type PROD to continue: ").strip() != "PROD":
                 sys.exit("Aborted.")
             host = PROD_HOST
+            global TRADES_CSV
+            TRADES_CSV = LIVE_TRADES_CSV
 
     key_id, key_file = find_key_id(a.key_id), find_key_file(a.key_file)
     if not a.dry_run:
@@ -456,6 +697,11 @@ def main():
                      "or pass --key-file / set KALSHI_KEY_FILE.")
         log(f"key id {key_id[:8]}…  key file {Path(key_file).name}")
     api = BotApi(key_id, key_file if not a.dry_run else None, host)
+    if a.reconcile:
+        if a.dry_run:
+            sys.exit("--reconcile needs the API key (no --dry-run).")
+        reconcile(api)
+        return
     try:
         Bot(api, a).run()
     except KeyboardInterrupt:
