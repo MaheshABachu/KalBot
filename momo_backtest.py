@@ -54,14 +54,24 @@ def fee_pc(price: float, contracts: int) -> float:
     return math.ceil(round(raw * 100, 9)) / 100 / contracts
 
 
+def ticker_close(ticker: str) -> datetime:
+    """KXBTC15M-26AUG121500-00 -> 2026-08-12 15:00 New York time. The repeated 1 AM hour
+    on DST fall-back carries an 'EST' suffix (second occurrence -> fold=1)."""
+    code = ticker.split("-")[1]
+    t = datetime.strptime(code[:11], "%y%b%d%H%M")
+    return t.replace(tzinfo=ZoneInfo("America/New_York"), fold=1 if code.endswith("EST") else 0)
+
+
 def windows(max_age: int):
     """Yield (market, quotes) per window from the consolidated DATASET.
     quotes[i] = (yes_bid, yes_ask) at i seconds after open, or None if unusable."""
-    closes = {m["ticker"]: m["close_time"] for m in json.loads(MARKETS.read_text())}
+    closes = ({m["ticker"]: m["close_time"] for m in json.loads(MARKETS.read_text(encoding="utf-8"))}
+              if MARKETS.exists() else {})
     cur, res, quotes = None, None, []
 
     def done():
-        close = datetime.fromisoformat(closes[cur].replace("Z", "+00:00"))
+        close = (datetime.fromisoformat(closes[cur].replace("Z", "+00:00")) if cur in closes
+                 else ticker_close(cur))
         return dict(ticker=cur, result=res, close=close.astimezone(LOCAL) if LOCAL else close), quotes
 
     for r in csv.DictReader(gzip.open(DATASET, "rt")):

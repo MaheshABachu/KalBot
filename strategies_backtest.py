@@ -57,11 +57,22 @@ MAX_AGE = 5
 
 
 # ------------------------------------------------------------------ data
+def ticker_close_time(tickers: pd.Series) -> pd.Series:
+    """KXBTC15M-26AUG121500-00 -> 2026-08-12 15:00 New York time (UTC). The repeated
+    1 AM hour on DST fall-back carries an 'EST' suffix. Matches markets.json 100%."""
+    code = tickers.str.split("-").str[1]
+    est = code.str.endswith("EST").to_numpy()
+    t = pd.to_datetime(code.str[:11], format="%y%b%d%H%M")
+    return t.dt.tz_localize("America/New_York", ambiguous=~est).dt.tz_convert("UTC")
+
+
 def load() -> dict:
     df = pd.read_csv(DATASET)
-    m = pd.DataFrame(json.loads(MARKETS.read_text()))[["ticker", "close_time"]]
-    df = df.merge(m, on="ticker")
-    df["close_time"] = pd.to_datetime(df["close_time"])
+    df["close_time"] = ticker_close_time(df["ticker"])
+    if MARKETS.exists():  # prefer Kalshi's own close_time where we have it (identical in practice)
+        m = pd.DataFrame(json.loads(MARKETS.read_text(encoding="utf-8")))[["ticker", "close_time"]]
+        known = df["ticker"].map(pd.Series(pd.to_datetime(m["close_time"]).to_numpy(), index=m["ticker"]))
+        df["close_time"] = known.fillna(df["close_time"])
     df = df.sort_values(["close_time", "sec_left"], ascending=[True, False]).reset_index(drop=True)
     w = int(df["ticker"].nunique())
     if len(df) != w * 900:
