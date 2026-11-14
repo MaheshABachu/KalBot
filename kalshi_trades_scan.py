@@ -25,6 +25,7 @@ Output (gitignored):
 Usage:
   python kalshi_trades_scan.py --days 92          # last ~3 months, resumable
   python kalshi_trades_scan.py --days 92 --workers 8 --rps 15
+  python kalshi_trades_scan.py --start 2025-12-10 --end 2026-03-01   # a date range (split across VMs)
 """
 from __future__ import annotations
 
@@ -228,6 +229,8 @@ def main():
     global LIMIT
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--days", type=float, default=92)
+    ap.add_argument("--start", help="first close date YYYY-MM-DD (UTC); overrides --days")
+    ap.add_argument("--end", help="last close date YYYY-MM-DD (UTC, exclusive; default now)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--rps", type=float, default=15, help="max requests/second across all workers")
     ap.add_argument("--consolidate-only", action="store_true", help="skip downloading; just rebuild DATASET")
@@ -237,8 +240,9 @@ def main():
     LIMIT = Limiter(a.rps)
     BARS.mkdir(parents=True, exist_ok=True)
 
-    end = datetime.now(timezone.utc)
-    start = end - timedelta(days=a.days)
+    day = lambda d: datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    end = day(a.end) - timedelta(seconds=1) if a.end else datetime.now(timezone.utc)
+    start = day(a.start) if a.start else end - timedelta(days=a.days)
     print(f"Listing windows {start:%Y-%m-%d %H:%M} -> {end:%Y-%m-%d %H:%M} UTC", file=sys.stderr)
     markets = list_markets(start, end)
     MARKETS.write_text(json.dumps(markets, indent=0))
