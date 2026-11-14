@@ -1,6 +1,30 @@
 # Next steps — KalBot
 
-Updated 2026-11-08. Ordered by priority. Dollar figures assume 10 contracts/trade.
+## 0. NOW (2026-11-14): let live momo v2.2 run — checkpoints
+Live since 2026-11-14 01:46 CT on the VM (service `kalbot`, real money, $44.76 start on exchange #2):
+`--risk-pct 1 --trend-risk-pct 3 --poll 1 --mom-cents 8 --min-price 40 --stop-pct 0 --max-daily-loss 10`.
+Rules: 1 s polls, 5-2 min left, ask 40-49c, side mid +8c over 180 s, spread <= 2c, IOC ask+1c, one try per
+window, hold to settlement. Size 3% of cash if the side is within 3c of its window-open price or above
+("trend"), else 1% ("bounce"); at $44 = 2 vs 1 contracts. Old code backup on VM: `kalshi_momo_bot.py.v21`.
+
+Backtest (93 days, 1,692 trades): +2.85c/contract +/-2.4 (95%); trend +5.5c, bounce +1.4c.
+Best of ~40 versions -> plan on half (~+1.4c). At half edge, 3 months: median $44 -> ~$85, profit ~80%,
+dips below $22 at some point ~14%, hits ~$0 ~1%. With zero edge: profit ~32%, hits ~$0 ~12%.
+
+Checkpoints:
+1. **Daily:** glance at the dashboard. Red days are normal (~40% of days even at half edge).
+2. **~1 week / ~150 trades:** copy `momo_live_trades.csv` + `momo_signals.csv` to `~`, download, and
+   analyse: trend vs bounce, YES vs NO (add `--side no` if YES ~0c), live fills vs backtest.
+   Only count trades after 2026-11-14 01:31 (earlier rows = v1/v2/v2.1).
+3. **~300 trades (2-3 weeks):** >= +1c/contract -> raise sizing; <= 0c -> stop the bot.
+4. **Balance below $22 early:** send logs right away (more likely in the no-edge case).
+5. If the account passes ~$100: raise `--max-daily-loss` to ~20% of balance (cap is a bug safety net only).
+
+Parallel work: BTC spot-price recorder (Coinbase, 1 s) to test whether Kalshi lags spot (section 4).
+
+---
+
+Older plan below (updated 2026-11-08; several items done — see CLAUDE.md status). Dollar figures assume 10 contracts/trade.
 
 ## 1. Record real order-book quotes every second (do first — everything depends on it)
 Kalshi has **no historical order book**. Minute candles = real quotes but once a minute; our

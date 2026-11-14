@@ -68,7 +68,7 @@ import sys
 import time
 import urllib.error
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from kalshi_trade import DEMO_HOST, SERIES, Kalshi, fills_summary, fnum, order_v2, parse_ts
@@ -317,6 +317,7 @@ class Bot:
         self.ticker = None
         self.close = None
         self.hist: deque = deque(maxlen=600)
+        self.open_mid: float | None = None  # first YES mid of this window (for --trend-risk-pct)
         self.traded_tickers: set[str] = set()
         self.trades = load_trades()
         if self.trades and list(self.trades[0].keys()) != TRADE_FIELDS:
@@ -354,7 +355,11 @@ class Bot:
     # ---------- main loop ----------
     def run(self):
         mode = "DRY-RUN (no orders)" if self.a.dry_run else ("PROD" if self.a.prod else "DEMO")
-        log(f"momo bot starting — {mode}, {self.a.contracts} contracts/trade, "
+        size_txt = (f"{self.a.risk_pct:g}% of cash/trade"
+                    + (f" ({self.a.trend_risk_pct:g}% if side within {self.a.trend_cents:g}c of window open or above)"
+                       if self.a.trend_risk_pct else "")
+                    if self.a.risk_pct and not self.a.dry_run else f"{self.a.contracts} contracts/trade")
+        log(f"momo bot starting — {mode}, {size_txt}, poll {self.a.poll:g}s, "
             f"entry {self.a.min_price:.0f}-{self.a.max_price:.0f}c, {self.a.min_left}-{self.a.max_left} min left, "
             f"mom >{self.a.mom_cents:.0f}c/{self.a.lookback}s, daily loss cap ${self.a.max_daily_loss:.0f}, "
             + (f"stop-loss at -{self.a.stop_pct:g}%" if self.a.stop_pct else "no stop-loss"))
@@ -391,6 +396,7 @@ class Bot:
                 self.shard = int(m["exchange_index"])
             self.hist.clear()
             seed_history(self.api, m, self.hist)
+            self.open_mid = self.hist[0][1] if self.hist else None
             log(f"new window {self.ticker} closes {self.close.astimezone().strftime('%H:%M')} "
                 f"(seeded {len(self.hist)} candles)")
         m = self.market
@@ -398,6 +404,8 @@ class Bot:
         q = book_quotes(self.api, self.ticker)
         if q:
             self.hist.append((t, q["yes_mid"]))
+            if self.open_mid is None and (now_utc() - (self.close - timedelta(minutes=15))).total_seconds() < 90:
+                self.open_mid = q["yes_mid"]  # only trust a live first quote taken near the open
 
         if t - self.last_settle_check > 30:
             self.settle_pending()
@@ -439,7 +447,10 @@ class Bot:
                 log(f"signal {side.upper()} @ {ask:.2f} skipped — {why}")
                 self.traded_tickers.add(self.ticker)
                 return
-            self.enter(m, side, ask, mom, secs_left, sig)
+            from_open = None
+            if q and self.open_mid is not None:
+                from_open = (q["yes_mid"] - self.open_mid) * (1 if side == "yes" else -1)
+            self.enter(m, side, ask, mom, secs_left, sig, from_open)
             return
 
     # ---------- money ----------
@@ -468,8 +479,19 @@ class Bot:
                 pass
         return usd
 
-    def size(self, limit: float) -> tuple[int, float | None, str]:
+    def trade_pct(self, from_open: float | None) -> tuple[float, str]:
+        """Risk % for this trade: --trend-risk-pct when the side is not more than --trend-cents
+        below its price at the window open (move continues the window's trend), else --risk-pct."""
+        if not (self.a.trend_risk_pct and self.a.risk_pct) or from_open is None:
+            return self.a.risk_pct, ""
+        c = from_open * 100
+        if c > -self.a.trend_cents:
+            return self.a.trend_risk_pct, f"trend {c:+.0f}c since open -> {self.a.trend_risk_pct:g}%"
+        return self.a.risk_pct, f"bounce {c:+.0f}c since open -> {self.a.risk_pct:g}%"
+
+    def size(self, limit: float, pct: float | None = None) -> tuple[int, float | None, str]:
         """(contracts, cash balance, reason when 0). Fixed --contracts unless --risk-pct is set."""
+        pct = self.a.risk_pct if pct is None else pct
         if not self.a.risk_pct:
             return self.a.contracts, None, ""
         try:
@@ -482,13 +504,13 @@ class Bot:
                                 f"there at kalshi.com/account/exchange-indexes")
             return 0, bal, f"cash ${bal:.2f} below --min-balance ${self.a.min_balance:.2f}"
         per = limit + 0.02  # price + ~2c fee
-        n = min(max(1, int(bal * self.a.risk_pct / 100 / per)), self.a.max_contracts)
+        n = min(max(1, int(bal * pct / 100 / per)), self.a.max_contracts)
         if n * per > bal:
             return 0, bal, f"can't afford {n} @ {limit:.2f} with ${bal:.2f}"
         return n, bal, ""
 
     # ---------- orders ----------
-    def enter(self, m, side, ask, mom, secs_left, sig):
+    def enter(self, m, side, ask, mom, secs_left, sig, from_open=None):
         limit = min(round(ask + self.a.slippage / 100, 2), round(self.a.max_price / 100 + self.a.slippage / 100, 2))
         self.traded_tickers.add(self.ticker)  # one attempt per window, filled or not
         if self.a.dry_run:
@@ -498,13 +520,14 @@ class Bot:
             self.pos = dict(ticker=self.ticker, side=side, row=None, left=self.a.contracts,
                             trigger=round(limit * (1 - self.a.stop_pct / 100), 4), sig=sig)
             return
-        count, bal, why = self.size(limit)
+        pct, sizing = self.trade_pct(from_open)
+        count, bal, why = self.size(limit, pct)
         if not count:
             log(f"signal {side.upper()} @ {ask:.2f} skipped - {why}")
             append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"skip: {why}"))
             return
         log(f"SIGNAL {self.ticker} BUY {count} {side.upper()} ask {ask:.2f} limit {limit:.2f} "
-            f"mom +{mom*100:.1f}c, {secs_left/60:.1f}m left")
+            f"mom +{mom*100:.1f}c, {secs_left/60:.1f}m left" + (f"  [{sizing}]" if sizing else ""))
         row = dict(time_local=stamp(), ticker=self.ticker, side=side, seconds_left=round(secs_left), ask=ask,
                    limit=limit, mom_cents=round(mom * 100, 1), count=count,
                    balance_before="" if bal is None else round(bal, 2))
@@ -549,7 +572,8 @@ class Bot:
             append_csv(TRADES_CSV, TRADE_FIELDS, row)
             self.pos = dict(ticker=self.ticker, side=side, row=row, left=filled,
                             trigger=round(cost / filled * (1 - self.a.stop_pct / 100), 4), sig=sig)
-        append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"ordered: filled {filled:g}/{count}"))
+        append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"ordered: filled {filled:g}/{count}"
+                                                    + (f" ({sizing})" if sizing else "")))
         avg = cost / filled if filled else 0.0
         log(f"  -> filled {filled:g}/{count}  avg {avg:.3f}  cost ${cost:.2f}  fees ${fees:.2f}  "
             f"[{src or 'IOC missed'}]")
@@ -666,6 +690,11 @@ def main():
                    help="sell when the bid falls this %% below the fill price (default 50; 0 = hold)")
     p.add_argument("--risk-pct", type=float, default=0,
                    help="size each trade at this %% of the real cash balance (overrides --contracts)")
+    p.add_argument("--trend-risk-pct", type=float, default=0,
+                   help="with --risk-pct: use this %% instead when the side is at/above its window-open price "
+                        "(within --trend-cents); 0 = off")
+    p.add_argument("--trend-cents", type=float, default=3,
+                   help="side may be up to this many cents below its window-open mid and still count as trend (default 3)")
     p.add_argument("--min-balance", type=float, default=5, help="stop buying if cash is below $X (default 5)")
     p.add_argument("--max-contracts", type=int, default=50, help="hard cap per order with --risk-pct (default 50)")
     p.add_argument("--yes-real-money", action="store_true",
