@@ -12,8 +12,9 @@ and serves one page that refreshes itself every 15 s:
   * two tabs (Live = real money, Paper) and a detail page per bot (tap a card):
     P&L for every day, daily bar chart, running total, all trades.
 
-Bots shown: strat (FINAL_TREND + SURGE_HOLD, separately) and momo. The accel /
-velocity scalpers were retired 2026-11-10 (load_scalper() kept for re-adding).
+Bots shown: momo (paper, live, double-down paper) and the Polymarket LoL Game 4 paper bot.
+Retired: accel / velocity scalpers 2026-11-10 (load_scalper() kept), FINAL_TREND + SURGE_HOLD
+(kalbot-strat) 2026-11-14 (load_strat() kept).
 Momo results are looked up from Kalshi's public API at most once a minute
 (same cache file as momo_score.py / kalbot_status.py).
 
@@ -33,11 +34,13 @@ import hmac
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
-from datetime import datetime
+import urllib.parse
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -134,6 +137,72 @@ def trade(bot, t, ticker, side, entry, pc, note=""):
     return dict(bot=bot, time=t, ticker=ticker, side=side, entry=entry, pc=pc, note=note)
 
 
+# ---------------------------------------------------------------- one window's price path
+# kalbot-strat records the prod order book every second for every KXBTC15M window in
+# strat_ticks_<date>.csv (time_local,ticker,seconds_left,yes_bid,yes_ask,...). The trade
+# popover on the page asks for one window: YES bid/ask every WINDOW_STEP_S seconds.
+TICKER_RE = re.compile(r"^KXBTC15M-[0-9A-Z]{6,14}-[0-9]{1,3}$")
+WINDOW_STEP_S = 3
+_win_cache: dict[str, bytes] = {}
+_win_lock = threading.Lock()
+
+
+def window_json(ticker: str, when: str) -> bytes | None:
+    """Price path of one window from the tick recordings. `when` = a time inside the window
+    (the trade's entry time, local) - picks the day file(s) and marks the entry."""
+    if not TICKER_RE.match(ticker):
+        return None
+    try:
+        t0 = datetime.strptime(when[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    with _win_lock:
+        hit = _win_cache.get(ticker)
+    if hit is not None:
+        return hit
+    days = [t0.date()]
+    if t0.hour == 0 and t0.minute < 20:          # window may have started yesterday
+        days.insert(0, t0.date() - timedelta(days=1))
+    if t0.hour == 23 and t0.minute >= 40:        # ... or close after midnight
+        days.append(t0.date() + timedelta(days=1))
+    needle = f",{ticker},".encode()
+    when_s = t0.strftime("%Y-%m-%d %H:%M:%S")
+    pts: list[list[float]] = []
+    entry_left = None
+    last_bucket = None
+    for d in days:
+        try:
+            fh = (HERE / f"strat_ticks_{d:%Y-%m-%d}.csv").open("rb")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if needle not in line:
+                    continue
+                p = line.decode("utf-8", "replace").rstrip("\r\n").split(",")
+                try:
+                    left, bid, ask = float(p[2]), float(p[3]), float(p[4])
+                except (ValueError, IndexError):
+                    continue
+                if entry_left is None and p[0] >= when_s:
+                    entry_left = left
+                bucket = int(left // WINDOW_STEP_S)
+                if bucket == last_bucket:
+                    continue
+                last_bucket = bucket
+                pts.append([round(left, 1), round(bid, 3), round(ask, 3)])
+    # recorder can stop before the close (e.g. book empty at 99c) -> also "closed" 20 min after entry
+    closed = bool(pts) and (pts[-1][0] <= 5 or datetime.now() - t0 > timedelta(minutes=20))
+    body = json.dumps(dict(ticker=ticker, points=pts, entry_left=entry_left, closed=closed,
+                           step=WINDOW_STEP_S), separators=(",", ":")).encode()
+    if closed:                                   # finished windows never change -> cache
+        with _win_lock:
+            if len(_win_cache) >= 300:
+                _win_cache.pop(next(iter(_win_cache)))
+            _win_cache[ticker] = body
+    return body
+
+
 # ---------------------------------------------------------------- loaders
 def load_strat() -> tuple[dict[str, list[dict]], dict[str, int], float | None]:
     rows = read_csv(HERE / "strat_trades.csv")
@@ -210,14 +279,20 @@ def load_momo_live() -> tuple[list[dict], float | None, dict]:
             continue
         settled = r.get("pnl") not in (None, "")
         usd = fnum(r["pnl"]) if settled else None
+        dd = fnum(r.get("dd_count"))
+        base = n - dd if 0 < dd < n else n
         note = [f"{n:g} ct, ${fnum(r['cost']) + fnum(r['fees']):.2f} in"]
+        if dd > 0:
+            note.append(f"doubled down {dd:g} @ {fnum(r.get('dd_cost')) / dd * 100:.0f}c")
         sc = fnum(r.get("stop_count"))
         if sc > 0:
             note.append(f"stop-loss sold {sc:g} @ {fnum(r.get('stop_proceeds')) / sc * 100:.0f}c")
         if settled and r.get("bot_pnl") not in (None, "") and abs(fnum(r["bot_pnl"]) - usd) >= 0.005:
             note.append("adjusted to Kalshi fills (manual trade)")
-        t = trade("MOMO_LIVE", r["time_local"], r["ticker"], r["side"], fnum(r["cost"]) / n,
-                  usd / n if settled else None, " · ".join(note))
+        # per ENTRY contract (same as the paper double-down cards); dollars stay exact
+        t = trade("MOMO_LIVE", r["time_local"], r["ticker"], r["side"],
+                  (fnum(r["cost"]) - fnum(r.get("dd_cost"))) / base,
+                  usd / base if settled else None, " · ".join(note))
         t["usd"] = usd
         out.append(t)
     state = {}
@@ -226,6 +301,57 @@ def load_momo_live() -> tuple[list[dict], float | None, dict]:
     except (OSError, ValueError):
         pass
     return out, state.get("updated"), state
+
+
+def load_momo_paper(tag: str, name: str) -> tuple[list[dict], float | None]:
+    """Paper momo bots (kalshi_momo_bot.py --paper TAG): simulated fills in momo_TAG_trades.csv.
+    P&L per contract is per ENTRY contract (a double-down add-on counts toward that trade's result)."""
+    path = HERE / f"momo_{tag}_trades.csv"
+    out = []
+    for r in read_csv(path):
+        n = fnum(r.get("filled"))
+        if n <= 0:
+            continue
+        base = n - fnum(r.get("dd_count"))
+        settled = r.get("pnl") not in (None, "")
+        note = [f"{base:g} ct @ {(fnum(r['cost']) - fnum(r.get('dd_cost'))) / base * 100:.0f}c"]
+        if fnum(r.get("dd_count")) > 0:
+            note.append(f"doubled down {fnum(r['dd_count']):g} @ {fnum(r['dd_cost']) / fnum(r['dd_count']) * 100:.0f}c")
+        t = trade(name, r["time_local"], r["ticker"], r["side"], (fnum(r["cost"]) - fnum(r.get("dd_cost"))) / base,
+                  fnum(r["pnl"]) / base if settled else None, " · ".join(note))
+        out.append(t)
+    sig = HERE / f"momo_{tag}_signals.csv"
+    return out, max(filter(None, [mtime(path), mtime(sig)]), default=None)
+
+
+def load_pmlol() -> tuple[list[dict], float | None, str]:
+    """Polymarket LoL Game 4 paper bot (pm_lol_bot.py). One OPEN row per entry + a SETTLED row
+    later; P&L per share (= per contract), fee included. Heartbeat = state file (saved every poll)."""
+    rows = read_csv(HERE / "pmlol_trades.csv")
+    settled = {r["slug"]: r for r in rows if r.get("status") == "SETTLED"}
+    out = []
+    for r in rows:
+        if r.get("status") != "OPEN":
+            continue
+        sh = fnum(r.get("shares")) or 1.0
+        s = settled.get(r["slug"])
+        note = [f"{sh:.0f} sh @ {fnum(r['avg_price']) * 100:.1f}c", f"spread {fnum(r.get('spread')) * 100:.0f}c"]
+        if s:
+            note.append(s.get("result", ""))
+        title = r.get("title", "").replace("LoL: ", "").split(" (BO5)")[0]
+        out.append(trade("PM_LOL_G4", r["time"], title, f"{r['side']} G4", fnum(r["avg_price"]),
+                         fnum(s["pnl"]) / sh if s else None, " · ".join(note)))
+    pos = ""
+    beat = mtime(HERE / "pmlol_state.json")
+    try:
+        st = json.loads((HERE / "pmlol_state.json").read_text(encoding="utf-8"))
+        eq = st.get("cash", 0) + sum(p.get("cash_out", 0) for p in st.get("open", {}).values())
+        if st.get("open"):  # page shows this as "OPEN: ..."
+            pos = ", ".join(f"{p['team']} Game 4 x{p['shares']:.0f} (${p['cash_out']:.2f})"
+                            for p in st["open"].values()) + f" · paper equity ${eq:,.2f}"
+    except (OSError, ValueError):
+        pass
+    return out, beat, pos
 
 
 def load_scalper(prefix: str, name: str) -> tuple[list[dict], float | None, str]:
@@ -242,15 +368,23 @@ def load_scalper(prefix: str, name: str) -> tuple[list[dict], float | None, str]
 
 # ---------------------------------------------------------------- snapshot
 BOTS = [  # key, label, unit, blurb, backtest, stale-after seconds (None = no 1 s heartbeat)
-    ("FINAL_TREND", "Final Trend", "kalbot-strat", "60-15 s left, buy side up >10c in 60 s, ask 60-92c",
-     "+7.1c/contract, 86% win, ~11/day", 120),
-    ("SURGE_HOLD", "Surge Hold", "kalbot-strat", "180-60 s left, jump >10c then hold, ask 25-75c",
-     "+6.0c/contract, 59% win, ~17/day", 120),
+    # FINAL_TREND / SURGE_HOLD (kalbot-strat) retired 2026-11-14: paper 56 tr -2.8c, 102 tr -6.7c;
+    # 93-day backtest +2.0c / +0.3c. Code + logs kept (load_strat still works if re-added).
     ("MOMO", "Momentum", "kalbot", "5-2 min left, underdog +5c over 3 min, ask 30-50c",
      "-2.8c/contract with realistic fills", None),
-    ("MOMO_LIVE", "Momentum LIVE ($)", "kalbot", "REAL MONEY: same signals, real IOC orders, sized by % of cash",
+    ("MOMO_LIVE", "Momentum LIVE ($)", "kalbot", "REAL MONEY: same signals, real IOC orders, sized by % of cash; double down -10c since 11-16 10:27",
      "paper card above = same signals at ask+1c; compare the two", None),
+    ("MOMO_DD10", "Momo double down -10c", "kalbot-paper@10",
+     "v2.2 entry; buy the same again once if the ask drops 10c below entry (P&L per entry contract)",
+     "93 days +2.7c/trade vs hold +2.6c; Jun-Aug -5.7c vs -2.5c", None),
+    ("MOMO_DD5", "Momo double down -5c", "kalbot-paper@5",
+     "v2.2 entry; buy the same again once if the ask drops 5c below entry (P&L per entry contract)",
+     "93 days +3.0c/trade vs hold +2.6c; Jun-Aug -5.6c vs -2.5c", None),
+    ("PM_LOL_G4", "Polymarket LoL Game 4", "kalbot-pmlol",
+     "LoL best-of-5 at 2-0: buy the cheaper Game 4 side (<50c); a 3-0 sweep settles 50/50. 3% of paper $1000",
+     "+4.3c/share all series, ~+2.8c liquid (not proven); ~1/day in season, off-season Nov-Jan", 300),
 ]
+MOMO_PAPER_TAGS = {"MOMO_DD10": "dd10", "MOMO_DD5": "dd5"}
 
 
 def daily(trades: list[dict], live: bool) -> list[dict]:
@@ -274,13 +408,17 @@ def daily(trades: list[dict], live: bool) -> list[dict]:
 
 def build_snapshot(momo_results: MomoResults) -> tuple[dict, dict]:
     today = datetime.now().strftime("%Y-%m-%d")
-    strat, misses, strat_beat = load_strat()
     momo, momo_beat = load_momo(momo_results)
     data = {
-        "FINAL_TREND": (strat.get("FINAL_TREND", []), strat_beat, "", misses.get("FINAL_TREND", 0)),
-        "SURGE_HOLD": (strat.get("SURGE_HOLD", []), strat_beat, "", misses.get("SURGE_HOLD", 0)),
         "MOMO": (momo, momo_beat, "", None),
     }
+    for key, tag in MOMO_PAPER_TAGS.items():
+        rows, beat = load_momo_paper(tag, key)
+        if rows or beat:
+            data[key] = (rows, beat, "", None)
+    pm_rows, pm_beat, pm_pos = load_pmlol()
+    if pm_rows or pm_beat:
+        data["PM_LOL_G4"] = (pm_rows, pm_beat, pm_pos, None)
     live, live_beat, live_state = load_momo_live()
     if live or live_state:
         data["MOMO_LIVE"] = (live, live_beat, "", None)
@@ -424,6 +562,12 @@ svg.bars{width:100%;height:150px;display:block}
 .days td.pl{font-weight:650}
 .days small{color:var(--mute)}
 [hidden]{display:none!important}
+.tr.chart{cursor:pointer}
+@media (hover:hover){.tr.chart:hover{background:var(--chip)}}
+.pop{position:fixed;z-index:5;width:min(380px,calc(100vw - 32px));background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+.pop .ph{font-weight:650;font-size:14px;font-variant-numeric:tabular-nums}
+.pop svg{width:100%;height:auto;display:block;margin-top:6px}
+.pop .foot{margin-top:4px}
 </style>
 </head>
 <body>
@@ -526,8 +670,77 @@ function tradeRow(t, showBot){
   r.appendChild(el("div","p "+(t.pc==null?"":cls(t.pc)), t.pc==null?"pending":(t.usd!=null?usd(t.usd):money(t.pc))));
   r.appendChild(el("div","b",`${t.time.slice(5,16)} · ${t.ticker.replace("KXBTC15M-","")}${t.note?" · "+t.note:""}`));
   r.appendChild(el("div","b",t.pc==null?"":(t.pc>0?"win":"loss")));
+  if(/^KXBTC15M-/.test(t.ticker||"")){ r.classList.add("chart"); r._t=t; }
   return r;
 }
+
+/* ---------- price-path popover: hover a trade (PC) or tap it (phone) */
+const POP=el("div","pop"); POP.hidden=true; document.body.appendChild(POP);
+const WIN=new Map(), HOVER=matchMedia("(hover:hover)").matches;
+let popKey=null;
+function tkey(t){ return t.ticker+"|"+t.time; }
+function hidePop(){ POP.hidden=true; popKey=null; }
+function placePop(r){
+  const rc=r.getBoundingClientRect(), h=POP.offsetHeight, w=POP.offsetWidth;
+  const below=rc.bottom+6+h<=innerHeight-8 || rc.top-6-h<8;
+  POP.style.top=Math.max(8,below?rc.bottom+6:rc.top-6-h)+"px";
+  POP.style.left=Math.max(16,Math.min(innerWidth-w-16,rc.left))+"px";
+}
+function winChart(d,t){
+  const NS="http://www.w3.org/2000/svg", w=360, h=170, L=30, R=8, T=8, Bm=20, s=document.createElementNS(NS,"svg");
+  s.setAttribute("viewBox",`0 0 ${w} ${h}`);
+  const no=t.side==="no", pts=d.points.map(p=>{ const b=no?1-p[2]:p[1], a=no?1-p[1]:p[2]; return [p[0],b,a]; });
+  const x=l=>L+(900-Math.min(900,Math.max(0,l)))/900*(w-L-R), y=v=>T+(1-v)*(h-T-Bm);
+  const mk=(tag,at)=>{ const e=document.createElementNS(NS,tag); for(const k in at) e.setAttribute(k,at[k]); s.appendChild(e); return e; };
+  const txt=(xx,yy,str,anc)=>{ const e=mk("text",{x:xx,y:yy,"font-size":10,fill:"var(--mute)","text-anchor":anc||"middle"}); e.textContent=str; };
+  [0,.25,.5,.75,1].forEach(v=>{ mk("line",{x1:L,x2:w-R,y1:y(v),y2:y(v),stroke:"currentColor",opacity:v===.5?.25:.1}); txt(L-4,y(v)+3,Math.round(v*100)+"c","end"); });
+  [900,600,300,0].forEach(l=>txt(x(l),h-5,l?(l/60)+"m left":"close",l===900?"start":l===0?"end":"middle"));
+  const col=t.pc==null?"var(--ink)":t.pc>0?"var(--good)":"var(--bad)";
+  if(pts.length>1){
+    const band=pts.map(p=>x(p[0]).toFixed(1)+","+y(p[2]).toFixed(1)).concat(pts.slice().reverse().map(p=>x(p[0]).toFixed(1)+","+y(p[1]).toFixed(1)));
+    mk("polygon",{points:band.join(" "),fill:col,opacity:.18});
+    mk("polyline",{points:pts.map(p=>x(p[0]).toFixed(1)+","+y((p[1]+p[2])/2).toFixed(1)).join(" "),fill:"none",stroke:col,"stroke-width":1.6,"stroke-linejoin":"round"});
+  }
+  mk("line",{x1:L,x2:w-R,y1:y(t.entry),y2:y(t.entry),stroke:"var(--warn)","stroke-dasharray":"3 3",opacity:.8});
+  if(d.entry_left!=null){
+    mk("line",{x1:x(d.entry_left),x2:x(d.entry_left),y1:T,y2:h-Bm,stroke:"var(--warn)","stroke-dasharray":"3 3",opacity:.5});
+    mk("circle",{cx:x(d.entry_left),cy:y(t.entry),r:4,fill:"var(--warn)",stroke:"var(--card)","stroke-width":1.5});
+  }
+  return s;
+}
+function fillPop(t,d){
+  POP.replaceChildren();
+  const res=t.pc==null?"pending":(t.usd!=null?usd(t.usd):money(t.pc));
+  POP.appendChild(el("div","ph",`${t.side.toUpperCase()} @ ${Math.round(t.entry*100)}c · ${t.time.slice(11,16)} · ${res}`));
+  POP.appendChild(el("div","foot",t.ticker.replace("KXBTC15M-","")));
+  if(d==="load"){ POP.appendChild(el("div","foot","loading price path...")); return; }
+  if(!d || !d.points || d.points.length<2){ POP.appendChild(el("div","foot",d===null?"Couldn't load the price path.":"No price recording for this window (kalbot-strat records it; it wasn't running then).")); return; }
+  POP.appendChild(winChart(d,t));
+  POP.appendChild(el("div","foot",`Price of ${t.side.toUpperCase()}: line = mid, band = bid to ask. Orange dot/dashes = your entry.${d.closed?"":" Window still open."}`));
+}
+async function showPop(r){
+  const t=r._t, k=tkey(t);
+  if(popKey===k && !POP.hidden) return;
+  popKey=k; POP.hidden=false;
+  const have=WIN.get(t.ticker);
+  fillPop(t,have||"load"); placePop(r);
+  if(have) return;
+  let d=null;
+  try{ d=await getJson("api/window?ticker="+encodeURIComponent(t.ticker)+"&t="+encodeURIComponent(t.time)); if(d.closed) WIN.set(t.ticker,d); }catch(e){}
+  if(popKey!==k) return;
+  fillPop(t,d); if(r.isConnected) placePop(r);
+}
+if(HOVER) document.addEventListener("mouseover",e=>{
+  const r=e.target.closest(".tr.chart");
+  if(r && r._t) showPop(r); else if(!e.target.closest(".pop")) hidePop();
+});
+document.addEventListener("click",e=>{
+  const r=e.target.closest(".tr.chart");
+  if(r && r._t){ if(!HOVER && popKey===tkey(r._t) && !POP.hidden) hidePop(); else showPop(r); }
+  else if(!e.target.closest(".pop")) hidePop();
+});
+addEventListener("scroll",hidePop,{passive:true});
+addEventListener("hashchange",hidePop);
 
 /* ---------- list page with Live / Paper tabs */
 function curTab(){
@@ -718,6 +931,15 @@ def make_handler(snap: Snapshot, password: str | None):
                 body = snap.bot_json(key)
                 if body is None:
                     self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self.send(body, "application/json")
+            elif path == "/api/window":
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                body = window_json(q.get("ticker", [""])[0], q.get("t", [""])[0])
+                if body is None:
+                    self.send_response(400)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                 else:

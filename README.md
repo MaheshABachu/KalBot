@@ -18,6 +18,7 @@ pays **$1** if right and **$0** if wrong, priced 1¢–99¢.
 | **Momentum** | `kalshi_momo_bot.py` | `kalbot` | Late-window underdog momentum (original strategy) | ~17/day; +5.3¢ on candles, **−2.8¢** with realistic 1 s fills |
 | **Acceleration** | `kalshi_accel_bot.py` | `kalbot-accel` | Scalper: buys accelerating side, sells when acceleration fades | **Retired 2026-11-10** |
 | **Velocity** | `kalshi_velocity_bot.py` | `kalbot-vel` | Scalper: buys side rising ≥3¢/s, sells when it stops | **Retired 2026-11-10** |
+| **Polymarket LoL G4** | `pm_lol_bot.py` | `kalbot-pmlol` | PAPER: LoL best-of-5 at 2-0 → buy the cheaper **Game 4** side (3-0 sweep settles 50/50) | ~1/day in season; +4.3¢/share all series, ~+2.8¢ liquid (not proven) |
 
 Backtest numbers are optimistic — plan on **half**. Judge each bot at **~300 paper trades**.
 
@@ -160,6 +161,17 @@ For the other bots use the same file with these names and commands:
 | `kalbot-accel` | `/usr/bin/python3 -u kalshi_accel_bot.py --prod --dry-run` |
 | `kalbot-vel` | `/usr/bin/python3 -u kalshi_velocity_bot.py --prod --dry-run` |
 
+**Momo paper bots with double down** (`kalbot-paper@.service` template; `@10` = double down at -10c, `@5` = -5c):
+upload `kalbot-paper@.service`, `kalshi_momo_bot.py`, `kalbot_web.py`, then
+```bash
+sudo cp ~/kalbot-paper@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now kalbot-paper@10 kalbot-paper@5
+```
+They read the prod order book (no key, never order), simulate fills like the backtest at 10 contracts,
+and log `momo_dd10_trades.csv` / `momo_dd5_trades.csv` (+ `_signals.csv`). Dashboard cards "Momo double
+down -10c / -5c" appear after their first signal. Stop one: `sudo systemctl stop kalbot-paper@5`.
+
 **Start / stop / restart:**
 ```bash
 sudo systemctl start kalbot-strat      # start now
@@ -256,6 +268,24 @@ the last 3 min**; IOC at ask+1¢; hold. One trade per window.
 On 1-minute candles (Oct 6–Nov 6) it showed +5.3¢. Replayed second by second with a realistic
 1 s fill delay it is **−2.8¢**: real moves run away before the order fills, so the fills you get
 are mostly the fake moves. Kept running to compare live results.
+
+### Polymarket LoL Game 4 (`pm_lol_bot.py`) — paper only
+Every LoL best-of-5 on Polymarket lists a "Game 4 Winner" market before the series. If the series
+ends 3-0, Game 4 is never played and that market settles **50/50** (each share pays 50¢). Once a
+team leads **2-0**, the bot buys whichever Game 4 side is under 50¢ and holds to settlement.
+Backtest (302 series Feb–Nov 2026, 1¢ slip + taker fee): **+4.3¢/share ±3.1**, train +4.7 / test +3.5;
+liquid series only (Game 1 volume ≥ $20k, the bot's default filter): **+2.8¢** (not proven at 95%).
+$1,000 at 3% → ~$1,500 in 9 months on liquid series; at half edge ~$1,250. LoL off-season Nov–Jan.
+No API key, never sends orders. It simulates a taker fill on the real order book and logs
+`pmlol_trades.csv`, `pmlol_signals.csv` (every 2-0, traded or skipped + why), `pmlol_books.csv`
+(Game 4 book at every score change, to test other entries later), `pmlol_state.json` (paper bankroll).
+```
+python3 pm_lol_bot.py --scan          # open LoL BO5 series and their score
+python3 pm_lol_bot.py --report        # paper equity + settled trades
+sudo cp kalbot-pmlol.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now kalbot-pmlol
+touch STOP_PMLOL                      # kill switch
+```
+Key question for the paper run: real spread/depth at entry (backtest assumed 1¢ over mid; at 3¢ the edge is gone).
 
 ### Acceleration / Velocity (`kalshi_accel_bot.py`, `kalshi_velocity_bot.py`)
 Scalpers that buy and sell within a window (details in each file's header). Research found

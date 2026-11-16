@@ -43,6 +43,7 @@ Train = first 70% of windows (rules were found here), test = last 30% (unseen).
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import math
 from pathlib import Path
@@ -51,7 +52,10 @@ import numpy as np
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
-DATASET = HERE / "kalshi_cache" / "kxbtc15m_1s.csv.gz"
+# --data / KALBOT_DATA: recent = Aug 12-Nov 12 (93 days, rules tuned here), older = Jun 15-Aug 11,
+# all = both merged (14,287 windows)
+DATASETS = {"recent": "kxbtc15m_1s.csv.gz", "older": "kxbtc15m_1s_older.csv.gz", "all": "kxbtc15m_1s_all.csv.gz"}
+DATASET = HERE / "kalshi_cache" / DATASETS[os.environ.get("KALBOT_DATA", "recent")]
 MARKETS = HERE / "kalshi_cache" / "markets.json"
 MAX_AGE = 5
 
@@ -181,10 +185,15 @@ def line(label, trades, misses, days):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--delay", type=int, default=1, help="seconds from signal to fill (default 1)")
+    ap.add_argument("--data", choices=list(DATASETS), help="dataset (default recent, or env KALBOT_DATA)")
     ap.add_argument("--slip", type=float, default=1, help="IOC limit = ask + this many cents (default 1)")
     ap.add_argument("--list", type=int, default=0, help="print the last N trades per strategy")
     ap.add_argument("--no-retry", action="store_true", help="a missed fill uses up the window (stricter)")
     a = ap.parse_args()
+    global DATASET
+    if a.data:
+        DATASET = HERE / "kalshi_cache" / DATASETS[a.data]
+    print(f"data: {DATASET.name}")
     d = load()
     W = len(d["yes"])
     cut = int(W * 0.7)

@@ -1,0 +1,13 @@
+[Unit]
+Description=KalBot PAPER Polymarket LoL Game 4 after 2-0
+After=network-online.target
+
+[Service]
+User=kalbot
+WorkingDirectory=/opt/kalbot
+ExecStart=/usr/bin/python3 -u pm_lol_bot.py --stake-pct 3
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

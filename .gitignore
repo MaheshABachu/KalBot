@@ -34,3 +34,7 @@ ticks/
 
 # local AI context (has VM IP / account details)
 CLAUDE.md
+pmlol_*.csv
+pmlol_state.json
+STOP_PMLOL
+*.tgz

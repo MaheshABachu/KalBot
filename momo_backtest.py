@@ -30,6 +30,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import os
 import csv
 import gzip
 import json
@@ -45,7 +46,10 @@ except Exception:  # pragma: no cover
     LOCAL = None
 
 HERE = Path(__file__).resolve().parent
-DATASET = HERE / "kalshi_cache" / "kxbtc15m_1s.csv.gz"  # built by kalshi_trades_scan.py
+# --data / KALBOT_DATA: recent = Aug 12-Nov 12 (93 days, rules tuned here), older = Jun 15-Aug 11,
+# all = both merged (14,287 windows)
+DATASETS = {"recent": "kxbtc15m_1s.csv.gz", "older": "kxbtc15m_1s_older.csv.gz", "all": "kxbtc15m_1s_all.csv.gz"}
+DATASET = HERE / "kalshi_cache" / DATASETS[os.environ.get("KALBOT_DATA", "recent")]
 MARKETS = HERE / "kalshi_cache" / "markets.json"
 
 
@@ -91,26 +95,29 @@ def side_q(q, side):
     return (yb, ya) if side == "yes" else (round(1 - ya, 4), round(1 - yb, 4))
 
 
+def mid_at(mids: dict, target: int, tol: int):
+    """YES mid at the latest poll at/before `target`, at most `tol` seconds earlier."""
+    for tt in range(target, target - tol - 1, -1):
+        if tt in mids:
+            return mids[tt]
+    return None
+
+
 def simulate(m: dict, quotes: list, a) -> dict | None:
     """Returns a trade dict, a miss dict, or None."""
-    hist = []  # (t, yes_mid) at polls with a usable quote
+    mids = {}  # t -> yes_mid at polls with a usable quote
     for t in range(a.phase, 900, a.poll):
         q = quotes[t]
         if q is None:
             continue
-        hist.append((t, (q[0] + q[1]) / 2))
+        mids[t] = (q[0] + q[1]) / 2
         left = 900 - t
         if not (a.min_left <= left <= a.max_left):
             continue
-        target, past = t - a.lookback, None
-        for ht, hm in hist:
-            if ht <= target:
-                past = (ht, hm)
-            else:
-                break
-        if past is None or target - past[0] > 45:
+        past = mid_at(mids, t - a.lookback, 45)
+        if past is None:
             continue
-        d = hist[-1][1] - past[1]
+        d = mids[t] - past
         for side, mom in (("yes", d), ("no", -d)):
             bid, ask = side_q(q, side)
             if not (a.lo / 100 <= ask < a.hi / 100) or mom * 100 <= a.mom:
@@ -127,11 +134,37 @@ def simulate(m: dict, quotes: list, a) -> dict | None:
                 return dict(base, filled=False)
             won = m["result"] == side
             pnl = (1 if won else 0) - fill - fee_pc(fill, a.contracts)
-            out = dict(base, filled=True, fill=fill, won=won, pnl=pnl, stopped=False, hold_pnl=pnl)
+            out = dict(base, filled=True, fill=fill, won=won, pnl=pnl, stopped=False, hold_pnl=pnl,
+                       dd=False, entry_pnl=pnl)
             if a.stop_pct:
                 stop_out(m, quotes, a, out, side, fill, tf)
+            elif getattr(a, "dd_cents", 0):
+                double_down(m, quotes, a, out, side, fill, tf)
             return out
     return None
+
+
+def double_down(m, quotes, a, out, side, fill, tf):
+    """Same as kalshi_momo_bot.py --dd-cents: once per window, when the side's ask is
+    <= fill - dd_cents and spread <= --spread with >= --dd-min-left s left, buy dd_mult x
+    the entry count IOC at ask + slip (filled --delay s later at that ask if <= limit).
+    Up to 5 tries. P&L stays per ENTRY contract (add-on leg included)."""
+    tries, t = 0, tf + a.poll
+    mult = getattr(a, "dd_mult", 1.0)
+    while t < 900 - getattr(a, "dd_min_left", 30) and tries < 5:
+        q = quotes[t]
+        if q is not None:
+            bid, ask = side_q(q, side)
+            if ask <= fill - a.dd_cents / 100 + 1e-9 and (ask - bid) * 100 <= a.spread + 1e-9 and ask > 0:
+                tries += 1
+                limit = round(ask + a.slip / 100, 2)
+                qx = quotes[min(t + a.delay, 899)]
+                f2 = side_q(qx, side)[1] if qx else None
+                if f2 is not None and f2 <= limit + 1e-9 and f2 < 1:
+                    leg = (1 if m["result"] == side else 0) - f2 - fee_pc(f2, max(1, round(a.contracts * mult)))
+                    out.update(dd=True, dd_fill=f2, dd_leg=leg, pnl=out["pnl"] + mult * leg)
+                    return
+        t += a.poll
 
 
 def stop_out(m, quotes, a, out, side, fill, tf):
@@ -186,6 +219,7 @@ def main():
     ap.add_argument("--poll", type=int, default=3, help="seconds between checks (live bot: 3)")
     ap.add_argument("--phase", type=int, default=0, help="first poll second within the window")
     ap.add_argument("--delay", type=int, default=1, help="seconds from signal to fill (default 1)")
+    ap.add_argument("--data", choices=list(DATASETS), help="dataset (default recent, or env KALBOT_DATA)")
     ap.add_argument("--max-age", type=int, default=5, help="max seconds since each side last traded")
     ap.add_argument("--lo", type=float, default=30)
     ap.add_argument("--hi", type=float, default=50)
@@ -201,7 +235,14 @@ def main():
                     help="sell when the side's bid falls this %% below the fill (0 = hold, live bot: 50)")
     ap.add_argument("--stop-stop", type=int, default=0, help="no stop-loss sells in the last N seconds")
     ap.add_argument("--flip", action="store_true", help="after a stop-loss sell, buy the other side")
+    ap.add_argument("--dd-cents", type=float, default=0, help="double down when ask <= fill - this (0 = off)")
+    ap.add_argument("--dd-mult", type=float, default=1.0)
+    ap.add_argument("--dd-min-left", type=int, default=30)
     a = ap.parse_args()
+    global DATASET
+    if a.data:
+        DATASET = HERE / "kalshi_cache" / DATASETS[a.data]
+    print(f"data: {DATASET.name}")
 
     if not DATASET.exists():
         raise SystemExit("No data. Run kalshi_trades_scan.py first.")
@@ -224,6 +265,12 @@ def main():
     print(f"signals {len(trades) + misses}, filled {len(trades)} (~{len(trades)/days:.1f}/day), "
           f"IOC misses {misses} (ask jumped past limit before fill)\n")
     summarize(trades, "ALL")
+    if a.dd_cents:
+        dd = [t for t in trades if t["dd"]]
+        if dd:
+            print(f"  double down -{a.dd_cents:g}c x{a.dd_mult:g}: {len(dd)} of {len(trades)} trades, "
+                  f"add-on leg EV {sum(t['dd_leg'] for t in dd)/len(dd)*100:+.1f}c/contract, "
+                  f"entry-only EV {sum(t['entry_pnl'] for t in trades)/len(trades)*100:+.1f}c")
     if a.stop_pct:
         st = [t for t in trades if t["stopped"]]
         print(f"  stop-loss {a.stop_pct:g}%: {len(st)} trades stopped out")

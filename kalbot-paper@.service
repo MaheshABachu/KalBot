@@ -1,0 +1,13 @@
+[Unit]
+Description=KalBot momo v2.2 PAPER with double down at -%i c
+After=network-online.target
+
+[Service]
+User=kalbot
+WorkingDirectory=/opt/kalbot
+ExecStart=/usr/bin/python3 -u kalshi_momo_bot.py --paper dd%i --dd-cents %i --poll 1 --min-price 40 --mom-cents 8 --stop-pct 0 --max-daily-loss 1000
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
