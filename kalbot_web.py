@@ -303,9 +303,11 @@ def load_momo_live() -> tuple[list[dict], float | None, dict]:
     return out, state.get("updated"), state
 
 
-def load_momo_paper(tag: str, name: str) -> tuple[list[dict], float | None]:
+def load_momo_paper(tag: str, name: str, unit: float = 0) -> tuple[list[dict], float | None]:
     """Paper momo bots (kalshi_momo_bot.py --paper TAG): simulated fills in momo_TAG_trades.csv.
-    P&L per contract is per ENTRY contract (a double-down add-on counts toward that trade's result)."""
+    P&L per contract is per ENTRY contract (a double-down add-on counts toward that trade's result).
+    unit > 0: divide real dollars by this many contracts instead (bots that vary size, e.g. 10 trend / 3
+    bounce), so the card's "@10 contracts" dollars equal what the paper bot actually made."""
     path = HERE / f"momo_{tag}_trades.csv"
     out = []
     for r in read_csv(path):
@@ -318,7 +320,7 @@ def load_momo_paper(tag: str, name: str) -> tuple[list[dict], float | None]:
         if fnum(r.get("dd_count")) > 0:
             note.append(f"doubled down {fnum(r['dd_count']):g} @ {fnum(r['dd_cost']) / fnum(r['dd_count']) * 100:.0f}c")
         t = trade(name, r["time_local"], r["ticker"], r["side"], (fnum(r["cost"]) - fnum(r.get("dd_cost"))) / base,
-                  fnum(r["pnl"]) / base if settled else None, " · ".join(note))
+                  fnum(r["pnl"]) / (unit or base) if settled else None, " · ".join(note))
         out.append(t)
     sig = HERE / f"momo_{tag}_signals.csv"
     return out, max(filter(None, [mtime(path), mtime(sig)]), default=None)
@@ -372,7 +374,7 @@ BOTS = [  # key, label, unit, blurb, backtest, stale-after seconds (None = no 1 
     # 93-day backtest +2.0c / +0.3c. Code + logs kept (load_strat still works if re-added).
     ("MOMO", "Momentum", "kalbot", "5-2 min left, underdog +5c over 3 min, ask 30-50c",
      "-2.8c/contract with realistic fills", None),
-    ("MOMO_LIVE", "Momentum LIVE ($)", "kalbot", "REAL MONEY: same signals, real IOC orders, sized by % of cash; double down -10c since 11-16 10:27",
+    ("MOMO_LIVE", "Momentum LIVE ($)", "kalbot", "REAL MONEY: same signals, real IOC orders, sized by % of cash; double down -10c since 11-16 10:27 (trend trades only since 11-16 evening)",
      "paper card above = same signals at ask+1c; compare the two", None),
     ("MOMO_DD10", "Momo double down -10c", "kalbot-paper@10",
      "v2.2 entry; buy the same again once if the ask drops 10c below entry (P&L per entry contract)",
@@ -380,11 +382,16 @@ BOTS = [  # key, label, unit, blurb, backtest, stale-after seconds (None = no 1 
     ("MOMO_DD5", "Momo double down -5c", "kalbot-paper@5",
      "v2.2 entry; buy the same again once if the ask drops 5c below entry (P&L per entry contract)",
      "93 days +3.0c/trade vs hold +2.6c; Jun-Aug -5.6c vs -2.5c", None),
+    ("MOMO_DDT", "Momo trend sizing + DD (paper $155)", "kalbot-paper-trend",
+     "v2.2 entry; 10 ct on trend trades (side within 3c of window open or above), 3 ct on bounce; "
+     "double down -10c on trend trades only. Real paper dollars (= 3%/1% of ~$155)",
+     "93 days +$514 at 10/3 ct (+$5.5/day), plan on half; Jun-Aug loses", None),
     ("PM_LOL_G4", "Polymarket LoL Game 4", "kalbot-pmlol",
      "LoL best-of-5 at 2-0: buy the cheaper Game 4 side (<50c); a 3-0 sweep settles 50/50. 3% of paper $1000",
      "+4.3c/share all series, ~+2.8c liquid (not proven); ~1/day in season, off-season Nov-Jan", 300),
 ]
-MOMO_PAPER_TAGS = {"MOMO_DD10": "dd10", "MOMO_DD5": "dd5"}
+MOMO_PAPER_TAGS = {"MOMO_DD10": "dd10", "MOMO_DD5": "dd5", "MOMO_DDT": "ddtrend"}
+MOMO_PAPER_UNIT = {"MOMO_DDT": 10}
 
 
 def daily(trades: list[dict], live: bool) -> list[dict]:
@@ -413,7 +420,7 @@ def build_snapshot(momo_results: MomoResults) -> tuple[dict, dict]:
         "MOMO": (momo, momo_beat, "", None),
     }
     for key, tag in MOMO_PAPER_TAGS.items():
-        rows, beat = load_momo_paper(tag, key)
+        rows, beat = load_momo_paper(tag, key, MOMO_PAPER_UNIT.get(key, 0))
         if rows or beat:
             data[key] = (rows, beat, "", None)
     pm_rows, pm_beat, pm_pos = load_pmlol()

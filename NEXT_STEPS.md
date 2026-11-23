@@ -1,84 +1,42 @@
-# Next steps — KalBot
+# Next steps
 
-## 0. NOW (2026-11-14): let live momo v2.2 run — checkpoints
-Live since 2026-11-14 01:46 CT on the VM (service `kalbot`, real money, $44.76 start on exchange #2):
-`--risk-pct 1 --trend-risk-pct 3 --poll 1 --mom-cents 8 --min-price 40 --stop-pct 0 --max-daily-loss 10`.
-Rules: 1 s polls, 5-2 min left, ask 40-49c, side mid +8c over 180 s, spread <= 2c, IOC ask+1c, one try per
-window, hold to settlement. Size 3% of cash if the side is within 3c of its window-open price or above
-("trend"), else 1% ("bounce"); at $44 = 2 vs 1 contracts. Old code backup on VM: `kalshi_momo_bot.py.v21`.
+Ordered by how likely each is to find something real. Background for every item is in
+[docs/JOURNEY.md](docs/JOURNEY.md).
 
-Backtest (93 days, 1,692 trades): +2.85c/contract +/-2.4 (95%); trend +5.5c, bounce +1.4c.
-Best of ~40 versions -> plan on half (~+1.4c). At half edge, 3 months: median $44 -> ~$85, profit ~80%,
-dips below $22 at some point ~14%, hits ~$0 ~1%. With zero edge: profit ~32%, hits ~$0 ~12%.
+## 1. Judge the live momo bot at ~300 trades
+- Split trades by version (v1/v2/v2.1/v2.2, before and after double-down) when analysing. Only v2.2 counts.
+- Compare live fills to the backtest fill model (slippage, miss rate), trend vs bounce, YES vs NO.
+- **≤ 0¢/contract → stop.** ≥ +1¢ → consider larger size. In between → keep running small.
+- The exam period (Jun–Aug) lost −2.5¢, so expect it to drift toward zero.
 
-Checkpoints:
-1. **Daily:** glance at the dashboard. Red days are normal (~40% of days even at half edge).
-2. **~1 week / ~150 trades:** copy `momo_live_trades.csv` + `momo_signals.csv` to `~`, download, and
-   analyse: trend vs bounce, YES vs NO (add `--side no` if YES ~0c), live fills vs backtest.
-   Only count trades after 2026-11-14 01:31 (earlier rows = v1/v2/v2.1).
-3. **~300 trades (2-3 weeks):** >= +1c/contract -> raise sizing; <= 0c -> stop the bot.
-4. **Balance below $22 early:** send logs right away (more likely in the no-edge case).
-5. If the account passes ~$100: raise `--max-daily-loss` to ~20% of balance (cap is a bug safety net only).
+## 2. Does Kalshi lag BTC spot? (best remaining idea)
+Windows settle on BTC's price, so a few seconds of lag would be an edge with a reason behind it.
+- Record Coinbase/Binance BTC-USD every second next to the order-book recorder.
+- Test: after a sharp spot move, how many seconds until Kalshi's mid catches up? Is there time to
+  fill at the old price after fees?
+- 1-minute BTC candles (`btc_spot_scan.py`) were too coarse. They showed no regime effect.
 
-Parallel work: BTC spot-price recorder (Coinbase, 1 s) to test whether Kalshi lags spot (section 4).
+## 3. Re-test everything on real order-book data
+`kalshi_strat_bot.py` records the live book every second (`strat_ticks_<date>.csv`, with sizes).
+After a few thousand windows, re-run momo and the retired rules on it. The backtests so far use
+quotes rebuilt from trade prints, and SURGE_HOLD showed those can behave differently from the book.
 
----
+## 4. Maker orders
+Resting orders appear to be fee-free on this series (`fee_type: quadratic`). Confirm with a tiny
+order. Markout research says a back-of-queue resting order mostly gets swept (−1.1¢), so this only
+works with queue priority. The recorded book depth is needed to estimate queue position.
 
-Older plan below (updated 2026-11-08; several items done — see CLAUDE.md status). Dollar figures assume 10 contracts/trade.
-
-## 1. Record real order-book quotes every second (do first — everything depends on it)
-Kalshi has **no historical order book**. Minute candles = real quotes but once a minute; our
-per-second file (`kalshi_cache/kxbtc15m_1s.csv.gz`) = real **trades**, with bid/ask *estimated*
-from them (match Kalshi's minute quotes exactly 93% of the time, within 1¢ 99%; ~6% of seconds
-look crossed). Good, but no order-book **depth** — can't tell if 60 contracts would fill.
-- Build a small recorder service on the VM: read `/markets/{t}/orderbook` every 1 s, log
-  bid, ask, and size at each to `book_<date>.csv` (~2 MB/day). Runs regardless of which bot is on.
-- Until then, keep `kalbot-vel` or `kalbot-accel` running — their `*_ticks_<date>.csv` already
-  log real quotes every second (ignore files before 2026-11-08: stale feed).
-- After 2–3 weeks (~2,000 windows) re-run every backtest on real quotes. That is the honest test.
-
-## 2. Keep paper trading the momo bot — no real money yet
-- Archive pre-fix logs once: `python3 momo_archive.py --since "<restart time>" --yes`.
-- Check daily: `python3 kalbot_status.py`, chart: `python3 momo_chart.py` → download `~/momo_chart.html`.
-- Evidence so far is mixed: candle backtest +3.3¢/contract on Oct 18–29, trade-based replay −2.8¢,
-  live paper today +3.8¢ (17 trades). **Judge at ~300 live trades.** Go live only if ≥ +3¢/contract;
-  drop the rule if ≤ 0¢.
-
-## 2b. New strategies from per-second data (`strategies_backtest.py`) — paper-test, don't trust yet
-Backtest Oct 18–29 + Nov 8 (1,011 windows, ~10.5 days), 1 s fill delay, IOC ask+1¢, fee @10:
-| Strategy | Trades/day | Win | EV/contract (95% range) | Unseen test | Verdict |
-|---|---|---|---|---|---|
-| FINAL_TREND | ~11 | 86% | +7.1¢ ± 6.3¢ | +4.1¢ (26 trades) | Best: all 9 nearby settings positive; edge shrinking over the period |
-| SURGE_HOLD | ~17 | 59% | +6.0¢ ± 6.8¢ | +5.9¢ (49 trades) | Promising; one of 4 hold variants tried |
-| FLOW_FADE | ~7 | 59% | +16.8¢ ± 11.3¢ | −6.6¢ (14 trades) | Likely overfit — failed its test |
-- Data covers only ~11 days and ~20 rule variants were tried: assume real edges are half or less.
-- **Built:** `kalshi_strat_bot.py` paper-trades both on the VM (service `kalbot-strat`) and records real
-  quotes every second (covers step 1). Check `python3 kalshi_strat_bot.py --report`; judge each at ~300 trades.
-- Lesson behind all three: the momo rule's edge vanished with a 1 s fill delay (+1.2¢ → −2.0¢):
-  real moves run away before a late order fills, so the fills you get are the fake moves.
-
-## 3. Migrate orders to Kalshi's V2 endpoint (blocks any real trading)
-`POST /portfolio/orders` returns `HTTP 410 deprecated_v1_order_endpoint`. Update
-`kalshi_trade.py`, both bots and `kalshi_latency.py`; verify one 1-contract order on **demo** first.
-
-## 4. Add the Bitcoin spot price
-Windows settle on BTC vs a strike. Log Coinbase/Binance BTC price every second next to the book
-and test whether Kalshi lags spot by a few seconds. A lag is an explainable edge; most patterns
-found by searching price data alone are not.
-
-## 5. Risk plumbing before real money
-- `--risk-pct` sizing (1% of bankroll/trade), weekly 20% drawdown pause, P&L from Kalshi fills.
-- Fix the dry-run status line ("today: N trades, P&L") to show signal counts.
+## 5. Polymarket LoL Game 4
+Paper bot is ready (`pm_lol_bot.py`). LoL is in off-season until ~January. The key question for
+the paper run is the real spread/depth at entry: the backtest assumed 1¢ over mid, and at 3¢ the edge is gone.
 
 ## 6. Housekeeping
-- Commit the new scripts (`kalshi_trades_scan.py`, `momo_backtest.py`, `momo_archive.py`,
-  `momo_chart.py`, `strategies_backtest.py`) and update `README.md` (it is UTF-16 and out of date).
-- Decide: delete `kalshi_cache/candles/` (24 MB) or keep as the only real historical quotes
-  (recommended: keep). `kalshi_cache/trades_1s/` (16 MB) is now duplicated by the merged file.
+- Add the strat bot to `kalbot_status.py`, or retire it in favour of the web dashboard.
+- Fix the momo `--dry-run` status line (counts real orders only, so always 0).
+- Move `kalshi_latency.py` and the retired scalpers to the V2 order endpoint, or delete them.
+- Add a license.
 
-## Rules of thumb (from all research so far)
-- Prices are well calibrated; most rules lose 1–3¢ to fees. Need > ~2.5¢/contract edge to beat
-  fee (~1.7¢ at 50¢) + spread.
-- Scalping (in and out) pays two fees — lost at every hold period tested.
-- Any rule picked as "best of many" overstates its edge: plan on half.
-- Size 1–2% of bankroll per trade. Never more until 300+ live trades prove the edge.
+## Rules of thumb
+- Need > ~2.5¢/contract of edge to beat fee + spread.
+- Best-of-many results: plan on half, and keep an untouched hold-out.
+- Size 1–2% of bankroll per trade until 300+ live trades prove the edge.

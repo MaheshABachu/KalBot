@@ -38,3 +38,14 @@ pmlol_*.csv
 pmlol_state.json
 STOP_PMLOL
 *.tgz
+
+# more bot logs / state / secrets
+momo_*_trades.csv
+momo_*_signals.csv
+STOP_*
+prod.key
+*.v21
+.claude/
+.vscode/
+.idea/
+*.log

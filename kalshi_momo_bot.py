@@ -391,7 +391,10 @@ class Bot:
             f"entry {self.a.min_price:.0f}-{self.a.max_price:.0f}c, {self.a.min_left}-{self.a.max_left} min left, "
             f"mom >{self.a.mom_cents:.0f}c/{self.a.lookback}s, daily loss cap ${self.a.max_daily_loss:.0f}, "
             + (f"stop-loss at -{self.a.stop_pct:g}%" if self.a.stop_pct else "no stop-loss")
-            + (f", double down x{self.a.dd_mult:g} at -{self.a.dd_cents:g}c" if self.a.dd_cents else ""))
+            + (f", double down x{self.a.dd_mult:g} at -{self.a.dd_cents:g}c" if self.a.dd_cents else "")
+            + (" (trend trades only)" if self.a.dd_cents and self.a.dd_trend_only else "")
+            + (f", bounce trades {self.a.bounce_contracts} contracts" if self.a.bounce_contracts
+               and (self.a.paper or not self.a.risk_pct) else ""))
         if not self.a.dry_run:
             usable = self.balance()
             log(f"balance ${usable:.2f} on exchange #{self.shard} (total ${self.last_total:.2f})"
@@ -556,15 +559,17 @@ class Bot:
     def enter(self, m, side, ask, mom, secs_left, sig, from_open=None):
         limit = min(round(ask + self.a.slippage / 100, 2), round(self.a.max_price / 100 + self.a.slippage / 100, 2))
         self.traded_tickers.add(self.ticker)  # one attempt per window, filled or not
+        trend = from_open is not None and from_open * 100 > -self.a.trend_cents
         if self.a.paper:
-            n = self.a.contracts
+            n = self.a.contracts if trend or not self.a.bounce_contracts else self.a.bounce_contracts
             ok, why = self.risk_ok()
             if not ok:
                 append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"skip: {why}"))
                 return
             fill = self.paper_fill(side, limit)
             log(f"PAPER {self.ticker} BUY {n} {side.upper()} ask {ask:.2f} limit {limit:.2f} mom +{mom*100:.1f}c, "
-                f"{secs_left/60:.1f}m left -> " + (f"filled @ {fill:.2f}" if fill else "IOC missed"))
+                f"{secs_left/60:.1f}m left [{'trend' if trend else 'bounce'}] -> "
+                + (f"filled @ {fill:.2f}" if fill else "IOC missed"))
             if fill is None:
                 append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action="paper: IOC missed"))
                 return
@@ -576,7 +581,7 @@ class Bot:
             append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"paper: filled {n} @ {fill:.2f}"))
             self.pos = dict(ticker=self.ticker, side=side, row=row, left=n,
                             trigger=round(fill * (1 - self.a.stop_pct / 100), 4), sig=sig,
-                            entry=fill, base=n, dd_done=False, dd_tries=0)
+                            entry=fill, base=n, dd_done=False, dd_tries=0, trend=trend)
             return
         if self.a.dry_run:
             log(f"SIGNAL {self.ticker} BUY {side.upper()} ask {ask:.2f} limit {limit:.2f} "
@@ -584,7 +589,7 @@ class Bot:
             append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action="dry-run: would buy"))
             self.pos = dict(ticker=self.ticker, side=side, row=None, left=self.a.contracts,
                             trigger=round(limit * (1 - self.a.stop_pct / 100), 4), sig=sig,
-                            entry=limit, base=self.a.contracts, dd_done=False, dd_tries=0)
+                            entry=limit, base=self.a.contracts, dd_done=False, dd_tries=0, trend=trend)
             return
         pct, sizing = self.trade_pct(from_open)
         count, bal, why = self.size(limit, pct)
@@ -638,7 +643,7 @@ class Bot:
             append_csv(TRADES_CSV, TRADE_FIELDS, row)
             self.pos = dict(ticker=self.ticker, side=side, row=row, left=filled,
                             trigger=round(cost / filled * (1 - self.a.stop_pct / 100), 4), sig=sig,
-                            entry=round(cost / filled, 4), base=filled, dd_done=False, dd_tries=0)
+                            entry=round(cost / filled, 4), base=filled, dd_done=False, dd_tries=0, trend=trend)
         append_csv(SIGNALS_CSV, SIGNAL_FIELDS, dict(sig, action=f"ordered: filled {filled:g}/{count}"
                                                     + (f" ({sizing})" if sizing else "")))
         avg = cost / filled if filled else 0.0
@@ -654,6 +659,8 @@ class Bot:
         side = p["side"]
         if p["dd_done"] or p["left"] <= 0 or p["dd_tries"] >= 5 or secs_left < self.a.dd_min_left:
             return
+        if self.a.dd_trend_only and not p.get("trend"):
+            return  # bounce trade: hold, no double down
         bid, ask = q[side]
         if ask > p["entry"] - self.a.dd_cents / 100 + 1e-9:
             return
@@ -866,6 +873,11 @@ def main():
                    help="double-down size as a multiple of the entry fill (default 1)")
     p.add_argument("--dd-min-left", type=float, default=30,
                    help="no double down with fewer seconds left (default 30)")
+    p.add_argument("--dd-trend-only", action="store_true",
+                   help="double down only on trend trades (side within --trend-cents of its window-open mid "
+                        "or above); bounce trades and trades with unknown open are held without doubling")
+    p.add_argument("--bounce-contracts", type=int, default=0,
+                   help="paper/fixed sizing: contracts on bounce trades (trend trades use --contracts); 0 = same")
     p.add_argument("--risk-pct", type=float, default=0,
                    help="size each trade at this %% of the real cash balance (overrides --contracts)")
     p.add_argument("--trend-risk-pct", type=float, default=0,

@@ -1,0 +1,13 @@
+[Unit]
+Description=KalBot quote recorder + FINAL_TREND/SURGE_HOLD paper trader
+After=network-online.target
+
+[Service]
+User=kalbot
+WorkingDirectory=/opt/kalbot
+ExecStart=/usr/bin/python3 -u kalshi_strat_bot.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
