@@ -34,7 +34,6 @@ the paper run is the real spread/depth at entry: the backtest assumed 1¢ over m
 - Add the strat bot to `kalbot_status.py`, or retire it in favour of the web dashboard.
 - Fix the momo `--dry-run` status line (counts real orders only, so always 0).
 - Move `kalshi_latency.py` and the retired scalpers to the V2 order endpoint, or delete them.
-- Add a license.
 
 ## Rules of thumb
 - Need > ~2.5¢/contract of edge to beat fee + spread.

@@ -168,4 +168,4 @@ Details, caveats and the reasoning behind each line are in [docs/JOURNEY.md](doc
 
 ## License
 
-No license file yet, so default copyright applies. Add one (e.g. MIT) before others reuse the code.
+[MIT](LICENSE). Use it however you like, at your own risk. The software comes with no warranty, and that includes any money you trade with it.
